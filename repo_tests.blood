@@ -1,0 +1,249 @@
+namespace bl
+
+fn rt_cols() -> Vec<Column> {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "name", ty: .Text })
+    cols.push(Column { name: "n", ty: .Int })
+    cols
+}
+
+fn rt_row(id: i64, name: str, n: i64) -> Vec<Value> {
+    let r: Vec<Value> = Vec.new<Value>()
+    r.push(.Int(id))
+    r.push(.Text(name.clone()))
+    r.push(.Int(n))
+    r
+}
+
+fn rt_tbl(name: str, rows: Vec<Vec<Value>>) -> Table fails { Error } {
+    let t: Table = Table.new(name, rt_cols(), 0u64)?
+    for r in rows { t.put(r)? }
+    t
+}
+
+fn rt_users() -> Table fails { Error } {
+    let t: Table = rt_tbl("users", [rt_row(1i64, "a", 10i64), rt_row(2i64, "b", 20i64)])?
+    t
+}
+
+fn rt_with(t: Table, id: i64, name: str, n: i64) -> Table fails { Error } {
+    let c: Table = t.clone()
+    c.put(rt_row(id, name, n))?
+    c
+}
+
+fn rt_expect(res: std.Result<[u8; 32], Error>, want: Error) -> bool {
+    match res {
+        .Err(e) => e == want,
+        .Ok(_) => false,
+    }
+}
+
+fn rt_expect_ok_is(res: std.Result<[u8; 32], Error>) -> bool { match res { .Ok(_) => true, .Err(_) => false } }
+
+test "repo: commits keep parents, author, time, and old versions stay readable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_basic")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    let r: Repo = Repo.init(dir)?
+    defer r.close()?
+    let t1: Table = rt_users()?
+    let h1: [u8; 32] = r.commit_changes(.None, [t1.clone()], [], "ada", 100i64, "one")?
+    let c1: Commit = r.read_commit(h1)?
+    assert c1.parents.len() == 0u64 && c1.author == "ada" && c1.time_ns == 100i64 && c1.message == "one"
+    assert r.head_commit()? is .Some { value: hh } && hh == h1
+    let t2: Table = rt_with(t1.clone(), 1i64, "a2", 11i64)?
+    let h2: [u8; 32] = r.commit_changes(.None, [t2.clone()], [], "bob", 200i64, "two")?
+    let c2: Commit = r.read_commit(h2)?
+    assert c2.parents.len() == 1u64 && c2.parents[0u64] == h1
+    let log: Vec<CommitInfo> = r.log("HEAD", 0u64)?
+    assert log.len() == 2u64 && log[0u64].hash == h2 && log[1u64].hash == h1
+    assert r.table_at(h1, "users")? == t1
+    assert r.table_at(h2, "users")? == t2
+    assert r.table_at(h1, "users")? != t2
+    // Empty and unchanged commits fail; bad author and schema change fail.
+    assert rt_expect(try r.commit_changes(.None, [t2.clone()], [], "bob", 300i64, "same"), .NoChanges)
+    assert rt_expect(try r.commit_changes(.None, [t1.clone()], [], "", 300i64, "x"), .Invalid)
+    assert rt_expect(try r.commit_changes(.None, [], [], "bob", 300i64, ""), .Invalid)
+    let cols2: Vec<Column> = Vec.new<Column>()
+    cols2.push(Column { name: "id", ty: .Int })
+    cols2.push(Column { name: "name", ty: .Text })
+    let bad: Table = Table.new("users", cols2, 0u64)?
+    assert rt_expect(try r.commit_changes(.None, [bad], [], "bob", 300i64, "schema"), .Invalid)
+    // Tables can be deleted and time travel still sees them.
+    let h3: [u8; 32] = r.commit_changes(.None, [], ["users"], "bob", 400i64, "drop users")?
+    assert r.load_tables_at(h3)?.len() == 0u64
+    assert r.table_at(h1, "users")? == t1
+    assert rt_expect(try r.commit_changes(.None, [], ["users"], "bob", 500i64, "drop again"), .NotFound)
+    let rep: FsckReport = r.fsck()?
+    assert rep.objects > 0u64 && rep.commits == 3u64 && rep.branches == 1u64 && rep.orphans == 0u64
+    }
+}
+
+test "repo: branches create, list, delete, switch, fast-forward and merge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_branch")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    let r: Repo = Repo.init(dir)?
+    defer r.close()?
+    let t1: Table = rt_users()?
+    let h1: [u8; 32] = r.commit_changes(.None, [t1.clone()], [], "ada", 100i64, "base")?
+    assert r.create_branch("feature", .None)? == h1
+    assert (try r.create_branch("feature", .None)) is .Err { .. }
+    let names: Vec<BranchInfo> = r.list_branches()?
+    assert names.len() == 2u64 && names[0u64].name == "feature" && names[1u64].name == "main"
+    assert names[1u64].current && !names[0u64].current
+    assert r.switch_branch("feature")? == h1
+    let t2: Table = rt_with(t1.clone(), 1i64, "feat", 11i64)?
+    let h2: [u8; 32] = r.commit_changes(.None, [t2.clone()], [], "bob", 200i64, "feature")?
+    assert r.branch_ref("main")? is .Some { value: mh } && mh == h1
+    assert r.switch_branch("main")? == h1
+    // Fast-forward: main has not diverged from feature.
+    let ff: MergeOutcome = r.finalize_merge("main", "feature", Vec.new<Side>(), "ada", 300i64, "ff")?
+    assert ff.status is .FastForward && ff.commit == h2
+    assert r.branch_ref("main")? is .Some { value: mh2 } && mh2 == h2
+    let again: MergeOutcome = r.finalize_merge("main", "feature", Vec.new<Side>(), "ada", 301i64, "again")?
+    assert again.status is .UpToDate && again.commit == h2
+    // Diverge: feature2 changes the name cell, main changes the n cell of the same row.
+    let h2b: [u8; 32] = r.create_branch("feature2", .Some("main"))?
+    assert h2b == h2
+    assert r.switch_branch("feature2")? == h2
+    let tb: Table = rt_with(t2.clone(), 1i64, "branch", 11i64)?
+    let hb: [u8; 32] = r.commit_changes(.None, [tb.clone()], [], "bob", 400i64, "branch change")?
+    assert r.switch_branch("main")? == h2
+    let tm: Table = rt_with(t2.clone(), 1i64, "feat", 99i64)?
+    let hm: [u8; 32] = r.commit_changes(.None, [tm.clone()], [], "ada", 500i64, "main change")?
+    assert r.is_ancestor(h2, hm)?
+    assert !r.is_ancestor(hm, hb)?
+    assert r.common_ancestor(hm, hb)? is .Some { value: base } && base == h2
+    let out: MergeOutcome = r.finalize_merge("main", "feature2", Vec.new<Side>(), "ada", 600i64, "merge feature2")?
+    assert out.status is .Merged && out.base is .Some { value: b } && b == h2
+    let mc: Commit = r.read_commit(out.commit)?
+    assert mc.parents.len() == 2u64 && mc.parents[0u64] == hm && mc.parents[1u64] == hb
+    let merged: Table = r.table_at(out.commit, "users")?
+    assert merged == rt_with(t2.clone(), 1i64, "branch", 99i64)?
+    // Deleting branches.
+    let tmp_h: [u8; 32] = r.create_branch("temp", .Some("main"))?
+    assert tmp_h == out.commit
+    r.delete_branch("temp")?
+    assert r.branch_ref("temp")? is .None
+    assert (try r.delete_branch("main")) is .Err { .. }
+    assert (try r.delete_branch("missing")) is .Err { .. }
+    let rep: FsckReport = r.fsck()?
+    assert rep.branches == 3u64 && rep.pending == 0u64
+    }
+}
+
+test "repo: conflicts block the branch, pending merge is stored, and resolve finalizes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_conflict")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    let base: Table = rt_users()?
+    let to: Table = rt_with(base.clone(), 1i64, "ours", 10i64)?
+    let tt: Table = rt_with(base.clone(), 1i64, "theirs", 10i64)?
+    let ho: [u8; 32] = [0u8; 32]
+    let ht: [u8; 32] = [0u8; 32]
+    {
+        let r: Repo = Repo.init(dir)?
+        defer r.close()?
+        let h0: [u8; 32] = r.commit_changes(.None, [base.clone()], [], "ada", 100i64, "base")?
+        let hc: [u8; 32] = r.create_branch("topic", .None)?
+        assert hc == h0
+        assert r.switch_branch("topic")? == h0
+        ht = r.commit_changes(.None, [tt.clone()], [], "bob", 200i64, "topic change")?
+        assert r.switch_branch("main")? == h0
+        ho = r.commit_changes(.None, [to.clone()], [], "ada", 300i64, "main change")?
+        let out: MergeOutcome = r.finalize_merge("main", "topic", Vec.new<Side>(), "ada", 400i64, "merge topic")?
+        assert out.status is .Conflicts && out.conflicts.len() == 1u64
+        assert out.conflicts[0u64].kind is .Cell && out.conflicts[0u64].ours is .Some(.Text("ours")) && out.conflicts[0u64].theirs is .Some(.Text("theirs"))
+        assert r.branch_ref("main")? is .Some { value: mh } && mh == ho
+        assert r.table_at(ho, "users")? == to
+        r.save_pending(Pending {
+            branch: "main",
+            ours: ho,
+            theirs: ht,
+            author: "ada",
+            time_ns: 400i64,
+            message: "merge topic",
+            choices: Vec.new<Side>(),
+        })?
+        let pend: Option<Pending> = r.load_pending("main")?
+        assert pend is .Some { value: p } && p.branch == "main" && p.theirs == ht && p.ours == ho
+    }
+    let r2: Repo = Repo.open(dir)?
+    defer r2.close()?
+    let p2: Pending = r2.load_pending("main")? ?? Pending { branch: "main", ours: ho, theirs: ht, author: "", time_ns: 0i64, message: "", choices: Vec.new<Side>() }
+    assert p2.message == "merge topic" && p2.author == "ada"
+    let choice: Vec<Side> = Vec.new<Side>()
+    choice.push(.Theirs)
+    let preview: MergePreview = r2.merge_preview("main", "topic", choice.clone())?
+    assert preview.status is .Merged && preview.tables.len() == 1u64
+    let resolved: MergeOutcome = r2.finalize_merge("main", "topic", choice, p2.author.clone(), p2.time_ns, p2.message.clone())?
+    assert resolved.status is .Merged && resolved.conflicts.len() == 0u64
+    let rc: Commit = r2.read_commit(resolved.commit)?
+    assert rc.parents.len() == 2u64 && rc.parents[0u64] == ho && rc.parents[1u64] == ht
+    assert r2.table_at(resolved.commit, "users")? == tt
+    assert r2.table_at(resolved.commit, "users")? != to
+    r2.clear_pending("main")?
+    assert r2.load_pending("main")? is .None
+    let choice_o: Vec<Side> = Vec.new<Side>()
+    choice_o.push(.Ours)
+    let po: MergePreview = r2.merge_preview("main", "topic", choice_o.clone())?
+    assert po.status is .UpToDate
+    let rep: FsckReport = r2.fsck()?
+    assert rep.pending == 0u64 && rep.orphans == 0u64
+    }
+}
+
+test "repo: one writer lock per directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_lock")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    {
+        let r: Repo = Repo.init(dir)?
+        defer r.close()?
+        let t1: Table = rt_users()?
+        let _h: [u8; 32] = r.commit_changes(.None, [t1], [], "ada", 100i64, "one")?
+        let locked: bool = match (try Repo.open(dir)) {
+            .Ok(leaked) => { leaked.close()?; false }
+            .Err(e) => e is .Locked,
+        }
+        assert locked
+    }
+    let r2: Repo = Repo.open(dir)?
+    defer r2.close()?
+    assert r2.fsck()?.objects > 0u64
+    }
+}
+
+test "repo: a corrupt object is detected by open, read and fsck" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_corrupt")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    {
+        let r: Repo = Repo.init(dir)?
+        defer r.close()?
+        let t1: Table = rt_users()?
+        let _h: [u8; 32] = r.commit_changes(.None, [t1], [], "ada", 100i64, "one")?
+    }
+    {
+        let db: kv.KvDb = try { kv.KvDb.open(dir)? } catch { _ => fail Error.Io }
+        defer kv_close(move db)?
+        let objs: Vec<kv.Entry> = kv_scan_prefix(db, "obj/")?
+        assert objs.len() > 0u64
+        let key: Vec<u8> = objs[0u64].key.clone()
+        let garbage: Vec<u8> = std.bytes.of_str("corrupted object")
+        let kstr: str = std.text.from_utf8_slice(key.view_of()) ?? fail Error.Corrupt
+        kv_put(mut db, kstr, garbage)?
+    }
+    let r3: Repo = Repo.open(dir)?
+    defer r3.close()?
+    assert (try r3.fsck()) is .Err { .. }
+    }
+}

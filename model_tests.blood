@@ -1,0 +1,172 @@
+namespace bl
+
+/// Small finite model of branches over immutable commits. A commit records the
+/// set of changes that exist at that point. A normal commit adds one change to
+/// its parent; a merge commit has two parents and contains their union.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct VcState {
+    pub n: u8,
+    pub masks: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub main: u8,
+    pub feat: u8,
+}
+
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub enum VcAct {
+    CommitMain { bit: u8 },
+    CommitFeat { bit: u8 },
+    Merge,
+}
+
+@derive(std.Show, Copy)
+pub struct VcModel { pub max_commits: u8 }
+
+const VC_MAX: u8 = 5u8
+const VC_NONE: u8 = 15u8
+
+fn vc_mask(s: VcState, id: u8) -> u8 {
+    ((s.masks >> (id.to_u32() * 3u32)) & 7u32).to_u8()
+}
+
+fn vc_nib(field: u32, id: u8) -> u8 {
+    ((field >> (id.to_u32() * 4u32)) & 15u32).to_u8()
+}
+
+fn vc_set_mask(field: u32, id: u8, v: u8) -> u32 {
+    let shift: u32 = id.to_u32() * 3u32
+    (field & ~(7u32 << shift)) | (v.to_u32() << shift)
+}
+
+fn vc_set_nib(field: u32, id: u8, v: u8) -> u32 {
+    let shift: u32 = id.to_u32() * 4u32
+    (field & ~(15u32 << shift)) | (v.to_u32() << shift)
+}
+
+fn vc_add(s: VcState, bit: u8, on_main: bool, max: u8) -> Option<VcState> {
+    if s.n >= max { return .None }
+    let tip: u8 = if on_main { s.main } else { s.feat }
+    let tip_mask: u8 = vc_mask(s, tip)
+    let b: u8 = if bit == 0u8 { 1u8 } else if bit == 1u8 { 2u8 } else { 4u8 }
+    if (tip_mask & b) != 0u8 { return .None }
+    let id: u8 = s.n
+    let mut_s: VcState = s
+    mut_s.masks = vc_set_mask(s.masks, id, tip_mask | b)
+    mut_s.p1 = vc_set_nib(s.p1, id, tip)
+    mut_s.p2 = vc_set_nib(s.p2, id, VC_NONE)
+    mut_s.n = id + 1u8
+    if on_main { mut_s.main = id } else { mut_s.feat = id }
+    .Some(mut_s)
+}
+
+fn vc_can_merge(s: VcState, max: u8) -> bool {
+    if s.n >= max || s.main == s.feat { return false }
+    let a: u8 = vc_mask(s, s.main)
+    let b: u8 = vc_mask(s, s.feat)
+    let u: u8 = a | b
+    u != a && u != b
+}
+
+fn vc_merge(s: VcState, max: u8) -> Option<VcState> {
+    if !vc_can_merge(s, max) { return .None }
+    let a: u8 = vc_mask(s, s.main)
+    let b: u8 = vc_mask(s, s.feat)
+    let id: u8 = s.n
+    let mut_s: VcState = s
+    mut_s.masks = vc_set_mask(s.masks, id, a | b)
+    mut_s.p1 = vc_set_nib(s.p1, id, s.main)
+    mut_s.p2 = vc_set_nib(s.p2, id, s.feat)
+    mut_s.n = id + 1u8
+    mut_s.main = id
+    .Some(mut_s)
+}
+
+impl verify.Named<VcAct> for VcModel {
+    fn action_name(_m: Self, a: VcAct) -> str {
+        match a {
+            .CommitMain { bit } => "commit_main_${bit}",
+            .CommitFeat { bit } => "commit_feat_${bit}",
+            .Merge => "merge",
+        }
+    }
+}
+
+impl verify.Model<VcState, VcAct> for VcModel {
+    fn init(_m: Self, mut out: Vec<VcState>) {
+        out.push(VcState { n: 1u8, masks: 0u32, p1: 15u32, p2: 15u32, main: 0u8, feat: 0u8 })
+    }
+
+    fn actions(m: Self, s: VcState, mut out: Vec<VcAct>) {
+        if s.n < m.max_commits {
+            for bit in 0..3u8 {
+                out.push(.CommitMain { bit })
+                out.push(.CommitFeat { bit })
+            }
+        }
+        if vc_can_merge(s, m.max_commits) { out.push(.Merge) }
+    }
+
+    fn step(m: Self, s: VcState, a: VcAct) -> Option<VcState> {
+        match a {
+            .CommitMain { bit } => vc_add(s, bit, true, m.max_commits),
+            .CommitFeat { bit } => vc_add(s, bit, false, m.max_commits),
+            .Merge => vc_merge(s, m.max_commits),
+        }
+    }
+
+    fn check(_m: Self, s: VcState, mut broken: Vec<verify.FailureId>) {
+        if s.n == 0u8 || s.n > VC_MAX { broken.push(vc_fail("shape")); return }
+        if s.main >= s.n || s.feat >= s.n { broken.push(vc_fail("tip")); return }
+        if vc_mask(s, 0u8) != 0u8 || vc_nib(s.p1, 0u8) != VC_NONE || vc_nib(s.p2, 0u8) != VC_NONE {
+            broken.push(vc_fail("root"))
+        }
+        for id in 1..s.n {
+            let p: u8 = vc_nib(s.p1, id)
+            let q: u8 = vc_nib(s.p2, id)
+            if p == VC_NONE || p >= id { broken.push(vc_fail("parent")); continue }
+            let pm: u8 = vc_mask(s, p)
+            let cm: u8 = vc_mask(s, id)
+            if (cm & pm) != pm { broken.push(vc_fail("change-lost")); continue }
+            if q != VC_NONE {
+                if q >= id { broken.push(vc_fail("second-parent")); continue }
+                if cm != (pm | vc_mask(s, q)) { broken.push(vc_fail("merge-union")) }
+            } else {
+                let extra: u8 = cm & ~pm
+                if extra == 0u8 || (extra & (extra - 1u8)) != 0u8 {
+                    broken.push(vc_fail("commit-immutable"))
+                }
+            }
+        }
+        // No branch may abandon a commit: every commit must be reachable from
+        // main or feat through parent links. Moving a branch backward would
+        // strand the newer commit.
+        let reach: [bool; 8] = [false; 8]
+        reach[s.main] = true
+        reach[s.feat] = true
+        for _ in 0..8u64 {
+            for id in 0..s.n.to_u64() {
+                let i: u8 = id.to_u8()
+                if reach[i] {
+                    let p: u8 = vc_nib(s.p1, i)
+                    let q: u8 = vc_nib(s.p2, i)
+                    if p != VC_NONE && p < s.n { reach[p] = true }
+                    if q != VC_NONE && q < s.n { reach[q] = true }
+                }
+            }
+        }
+        for id in 0..s.n { if !reach[id] { broken.push(vc_fail("branch-rewind")); continue } }
+    }
+}
+
+fn vc_fail(name: str) -> verify.FailureId {
+    verify.FailureId.invariant(name.clone(), verify.FailureKind.Custom(name.clone()))
+}
+
+test "model: commits never change, branches only move forward, merges keep every change" {
+    let found: verify.Explored<VcState, VcAct, verify.Exact<VcModel, VcState>> = verify.spec<VcModel, VcState, VcAct>(VcModel { max_commits: VC_MAX }).try_explore(.{ name: "bl_branch_model" })
+    let assert .Proved { stats: .Graph { states, edges, depth, .. } } = found.verdict
+    assert states > 20u64
+    assert edges > 0u64
+    assert depth >= 3u64
+}
