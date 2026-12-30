@@ -1,0 +1,626 @@
+/// Binary format for bl. Every record is versioned and self-describing.
+/// Hashing is BLAKE3; hashes are names, not encryption.
+namespace bl
+
+pub const FORMAT_VERSION: u32 = 1u32
+pub const CHUNK_ROWS: u64 = 64u64
+
+const MAGIC_CHUNK: [u8; 4] = [66u8, 76u8, 67u8, 49u8]
+const MAGIC_TABLE: [u8; 4] = [66u8, 76u8, 84u8, 49u8]
+const MAGIC_SNAPSHOT: [u8; 4] = [66u8, 76u8, 83u8, 49u8]
+const MAGIC_COMMIT: [u8; 4] = [66u8, 76u8, 77u8, 49u8]
+const MAGIC_PENDING: [u8; 4] = [66u8, 76u8, 80u8, 49u8]
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    Io,
+    Corrupt,
+    NotFound,
+    Invalid,
+    AlreadyExists,
+    NoChanges,
+    NoCommit,
+    Unsupported,
+    Locked,
+    Sql,
+    Usage,
+}
+
+/// A typed column. `Int` is a signed 64-bit integer.
+@derive(std.Eq, std.Show, Copy)
+pub enum ColType { Int, Text, Bytes }
+
+/// A non-null cell value. The type tag is part of the value.
+@derive(std.Eq, std.Show)
+pub enum Value {
+    Int(i64),
+    Text(str),
+    Bytes(Vec<u8>),
+}
+
+@derive(std.Eq)
+pub struct Column {
+    pub name: str,
+    pub ty: ColType,
+}
+
+/// A table image. Rows are sorted by the primary key and keys are unique.
+@derive(std.Eq)
+pub struct Table {
+    pub name: str,
+    pub columns: Vec<Column>,
+    pub pk: u64,
+    pub rows: Vec<Vec<Value>>,
+}
+
+/// The root object of a table. It holds the schema and the ordered chunk hashes.
+@derive(std.Eq)
+pub struct TableRoot {
+    pub name: str,
+    pub columns: Vec<Column>,
+    pub pk: u64,
+    pub row_count: u64,
+    pub chunks: Vec<[u8; 32]>,
+}
+
+/// One member of a commit root: a table name and the hash of its TableRoot.
+@derive(std.Eq)
+pub struct SnapshotEntry {
+    pub name: str,
+    pub root: [u8; 32],
+}
+
+/// The root object of a commit: one table entry per table, sorted by name.
+@derive(std.Eq)
+pub struct Snapshot {
+    pub tables: Vec<SnapshotEntry>,
+}
+
+@derive(std.Eq)
+pub struct Commit {
+    pub root: [u8; 32],
+    pub parents: Vec<[u8; 32]>,
+    pub author: str,
+    pub time_ns: i64,
+    pub message: str,
+}
+
+pub struct ObjectWrite {
+    pub bytes: Vec<u8>,
+    pub hash: [u8; 32],
+}
+
+pub struct EncodedTable {
+    pub root: [u8; 32],
+    pub objects: Vec<ObjectWrite>,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Side { Unresolved, Ours, Theirs }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ConflictKind { Cell, RowDelete, TableDelete, TableSchema }
+
+/// One reported conflict. `ordinal` is the stable number shown by the CLI.
+/// A cell conflict has a key and a column. A row-delete conflict has a key.
+/// A table conflict has neither.
+pub struct Conflict {
+    pub ordinal: u64,
+    pub table: str,
+    pub kind: ConflictKind,
+    pub key: Option<Value>,
+    pub column: Option<u64>,
+    pub base: Option<Value>,
+    pub ours: Option<Value>,
+    pub theirs: Option<Value>,
+}
+
+/// A saved unresolved merge for one branch.
+pub struct Pending {
+    pub branch: str,
+    pub ours: [u8; 32],
+    pub theirs: [u8; 32],
+    pub author: str,
+    pub time_ns: i64,
+    pub message: str,
+    pub choices: Vec<Side>,
+}
+
+// ---- small helpers --------------------------------------------------------
+
+pub fn hash_hex(h: [u8; 32]) -> str {
+    std.enc.hex_32(h)
+}
+
+pub fn hash_object_key(h: [u8; 32]) -> str {
+    "obj/${std.enc.hex_32(h)}"
+}
+
+pub fn commit_key(h: [u8; 32]) -> str {
+    "commit/${std.enc.hex_32(h)}"
+}
+
+pub fn ref_key(name: str) -> str {
+    "ref/${name}"
+}
+
+pub fn pending_key(branch: str) -> str {
+    "merge/${branch}"
+}
+
+pub fn parse_hash(text: str) -> [u8; 32] fails { Error } {
+    if text.len() != 64u64 { fail Error.Invalid }
+    let raw: Vec<u8> = std.enc.hex_decode_vec(text) ?? fail Error.Invalid
+    if raw.len() != 32u64 { fail Error.Invalid }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    out
+}
+
+pub fn is_ident(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 128u64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let alpha: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+        let digit: bool = c >= 48u8 && c <= 57u8
+        if !(alpha || (digit && i > 0u64)) { return false }
+    }
+    true
+}
+
+pub fn valid_branch_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 128u64 { return false }
+    if name == "." || name == ".." || name == "HEAD" { return false }
+    if name.starts_with("/") || name.ends_with("/") || name.contains("..") || name.contains("//") { return false }
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            || c == 95u8 || c == 45u8 || c == 46u8 || c == 47u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn value_plain(v: Value) -> str {
+    match v {
+        .Int(i) => "${i}",
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.enc.hex_str(b.view_of()),
+    }
+}
+
+pub fn value_display(v: Value) -> str {
+    match v {
+        .Int(i) => "${i}",
+        .Text(s) => "\"${s}\"",
+        .Bytes(b) => "x'${std.enc.hex_str(b.view_of())}'",
+    }
+}
+
+fn type_rank(t: ColType) -> u8 {
+    match t {
+        .Int => 0u8,
+        .Text => 1u8,
+        .Bytes => 2u8,
+    }
+}
+
+fn value_rank(v: Value) -> u8 {
+    match v {
+        .Int(_) => 0u8,
+        .Text(_) => 1u8,
+        .Bytes(_) => 2u8,
+    }
+}
+
+/// Total order used for primary keys: integers, then text, then bytes.
+pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
+    let ra: u8 = value_rank(a)
+    let rb: u8 = value_rank(b)
+    if ra != rb { return ra.cmp(rb) }
+    match (a, b) {
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Text(x), .Text(y)) => x.cmp(y),
+        (.Bytes(x), .Bytes(y)) => x.view_of().cmp(y.view_of()),
+        _ => .Equal,
+    }
+}
+
+fn column_eq(a: Column, b: Column) -> bool {
+    a.name == b.name && a.ty == b.ty
+}
+
+pub fn schema_eq(a: Table, b: Table) -> bool {
+    if a.name != b.name || a.pk != b.pk || a.columns.len() != b.columns.len() { return false }
+    for i in 0..a.columns.len() {
+        if !column_eq(a.columns[i], b.columns[i]) { return false }
+    }
+    true
+}
+
+// ---- table construction and validation -----------------------------------
+
+pub fn Table.new(name: str, columns: Vec<Column>, pk: u64) -> Table fails { Error } {
+    if !is_ident(name) { fail Error.Invalid }
+    if columns.len() == 0u64 || pk >= columns.len() { fail Error.Invalid }
+    for i in 0..columns.len() {
+        if !is_ident(columns[i].name) { fail Error.Invalid }
+        for j in 0..i {
+            if columns[i].name == columns[j].name { fail Error.Invalid }
+        }
+    }
+    Table { name: name.clone(), columns: columns.clone(), pk, rows: Vec.new<Vec<Value>>() }
+}
+
+/// Checks schema, row width, primary-key type, sort order and uniqueness.
+pub fn Table.validate(t: Table) fails { Error } {
+    let _ = Table.new(t.name, t.columns.clone(), t.pk)?
+    let key_type: ColType = t.columns[t.pk].ty
+    for i in 0..t.rows.len() {
+        let row: Vec<Value> = t.rows[i].clone()
+        if row.len() != t.columns.len() { fail Error.Invalid }
+        for c in 0..row.len() {
+            match (t.columns[c].ty, row[c]) {
+                (.Int, .Int(_)) | (.Text, .Text(_)) | (.Bytes, .Bytes(_)) => ()
+                _ => fail Error.Invalid,
+            }
+        }
+        if value_rank(row[t.pk]) != type_rank(key_type) { fail Error.Invalid }
+        if i > 0u64 {
+            let prev: Vec<Value> = t.rows[i - 1u64].clone()
+            if !(value_cmp(prev[t.pk], row[t.pk]) is .Less) { fail Error.Invalid }
+        }
+    }
+}
+
+/// Inserts or replaces a row by primary key, then keeps the table sorted.
+pub fn Table.put(mut t: Table, row: Vec<Value>) fails { Error } {
+    if row.len() != t.columns.len() { fail Error.Invalid }
+    let key: Value = row[t.pk].clone()
+    let replaced: bool = false
+    for i in 0..t.rows.len() {
+        if value_cmp(t.rows[i][t.pk], key) is .Equal {
+            t.rows[i] = row.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced { t.rows.push(row.clone()) }
+    let pk: u64 = t.pk
+    t.rows.sort_by { a, b => value_cmp(a[pk], b[pk]) }
+    t.validate()?
+}
+
+/// Deletes a row by primary key. Returns true when a row was removed.
+pub fn Table.remove(mut t: Table, key: Value) -> bool {
+    for i in 0..t.rows.len() {
+        if value_cmp(t.rows[i][t.pk], key) is .Equal {
+            let _removed: Vec<Value> = t.rows.remove(i) ?? Vec.new<Value>()
+            return true
+        }
+    }
+    false
+}
+
+pub fn Table.find(t: Table, key: Value) -> Option<Vec<Value>> {
+    for i in 0..t.rows.len() {
+        if value_cmp(t.rows[i][t.pk], key) is .Equal { return .Some(t.rows[i].clone()) }
+    }
+    .None
+}
+
+// ---- binary writer --------------------------------------------------------
+
+fn enc_u32(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
+fn enc_u64(mut b: std.bytes.Bytes, v: u64) { b.push_u64_le(v) }
+fn enc_magic(mut b: std.bytes.Bytes, m: [u8; 4]) { b.push_bytes(m) }
+fn enc_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+fn enc_hash(mut b: std.bytes.Bytes, h: [u8; 32]) {
+    for i in 0..32u64 { b.push_byte(h[i]) }
+}
+fn enc_type(mut b: std.bytes.Bytes, t: ColType) {
+    b.push_byte(match t { .Int => 1u8, .Text => 2u8, .Bytes => 3u8 })
+}
+fn enc_value(mut b: std.bytes.Bytes, v: Value) {
+    match v {
+        .Int(i) => { b.push_byte(1u8); b.push_u64_le(i.to_u64()) }
+        .Text(s) => { b.push_byte(2u8); enc_str(mut b, s) }
+        .Bytes(x) => { b.push_byte(3u8); b.push_u32_le(x.len().to_u32()); b.push_bytes(x.view_of()) }
+    }
+}
+fn enc_column(mut b: std.bytes.Bytes, c: Column) {
+    enc_str(mut b, c.name)
+    enc_type(mut b, c.ty)
+}
+
+// ---- binary reader --------------------------------------------------------
+
+priv struct Reader {
+    src: [u8],
+    at: u64,
+}
+
+fn Reader.ensure(r: Reader, n: u64) -> () fails { Error } {
+    if n > r.src.len() - r.at { fail Error.Corrupt }
+}
+
+fn Reader.magic(mut r: Reader, want: [u8; 4]) -> () fails { Error } {
+    r.ensure(4u64)?
+    for i in 0..4u64 {
+        if r.src[r.at + i] != want[i] { fail Error.Corrupt }
+    }
+    r.at += 4u64
+}
+
+fn Reader.u8(mut r: Reader) -> u8 fails { Error } {
+    r.ensure(1u64)?
+    let v: u8 = r.src[r.at]
+    r.at += 1u64
+    v
+}
+
+fn Reader.u32(mut r: Reader) -> u32 fails { Error } {
+    r.ensure(4u64)?
+    let v: u32 = std.bytes.load_u32_le(r.src, r.at)
+    r.at += 4u64
+    v
+}
+
+fn Reader.u64(mut r: Reader) -> u64 fails { Error } {
+    r.ensure(8u64)?
+    let v: u64 = std.bytes.load_u64_le(r.src, r.at)
+    r.at += 8u64
+    v
+}
+
+fn Reader.bytes(mut r: Reader, n: u64) -> Vec<u8> fails { Error } {
+    r.ensure(n)?
+    let out: Vec<u8> = r.src[r.at..r.at + n].to_vec()
+    r.at += n
+    out
+}
+
+fn Reader.str(mut r: Reader) -> str fails { Error } {
+    let n: u64 = r.u32()?.to_u64()
+    let raw: Vec<u8> = r.bytes(n)?
+    std.text.from_utf8_slice(raw.view_of()) ?? fail Error.Corrupt
+}
+
+fn Reader.hash(mut r: Reader) -> [u8; 32] fails { Error } {
+    r.ensure(32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = r.src[r.at + i] }
+    r.at += 32u64
+    out
+}
+
+fn Reader.version(mut r: Reader) -> () fails { Error } {
+    let v: u32 = r.u32()?
+    if v != FORMAT_VERSION { fail Error.Unsupported }
+}
+
+fn dec_type(tag: u8) -> ColType fails { Error } {
+    if tag == 1u8 { .Int } else if tag == 2u8 { .Text } else if tag == 3u8 { .Bytes } else { fail Error.Corrupt }
+}
+
+fn dec_value(mut r: Reader) -> Value fails { Error } {
+    let tag: u8 = r.u8()?
+    if tag == 1u8 {
+        .Int(r.u64()?.to_i64())
+    } else if tag == 2u8 {
+        .Text(r.str()?)
+    } else if tag == 3u8 {
+        let n: u64 = r.u32()?.to_u64()
+        .Bytes(r.bytes(n)?)
+    } else {
+        fail Error.Corrupt
+    }
+}
+
+fn Reader.column(mut r: Reader) -> Column fails { Error } {
+    let name: str = r.str()?
+    let ty: ColType = dec_type(r.u8()?)?
+    Column { name, ty }
+}
+
+fn Reader.end(r: Reader) -> () fails { Error } {
+    if r.at != r.src.len() { fail Error.Corrupt }
+}
+
+// ---- chunks and table roots ----------------------------------------------
+
+fn encode_chunk(rows: [Vec<Value>]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + rows.len() * 32u64)
+    enc_magic(mut b, MAGIC_CHUNK)
+    enc_u32(mut b, FORMAT_VERSION)
+    enc_u32(mut b, rows.len().to_u32())
+    for row in rows {
+        for v in row { enc_value(mut b, v.clone()) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes a table as changed chunks plus its root object. All hashes are
+/// content hashes, so an unchanged chunk keeps the same name across commits.
+pub fn encode_table(t: Table) -> EncodedTable fails { Error } {
+    t.validate()?
+    let objects: Vec<ObjectWrite> = Vec.new<ObjectWrite>()
+    let hashes: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+    let at: u64 = 0u64
+    while at < t.rows.len() {
+        let end: u64 = std.num.min<u64>(at + CHUNK_ROWS, t.rows.len())
+        let bytes: Vec<u8> = encode_chunk(t.rows[at..end])
+        let h: [u8; 32] = std.hash.blake3(bytes.view_of())
+        objects.push(ObjectWrite { bytes, hash: h })
+        hashes.push(h)
+        at = end
+    }
+    let root_bytes: Vec<u8> = encode_table_root(t, hashes.view_of(), t.rows.len())
+    let root: [u8; 32] = std.hash.blake3(root_bytes.view_of())
+    objects.push(ObjectWrite { bytes: root_bytes, hash: root })
+    EncodedTable { root, objects }
+}
+
+/// Decodes a chunk whose rows have `width` cells. The width comes from the table schema.
+pub fn decode_chunk_width(src: [u8], width: u64) -> Vec<Vec<Value>> fails { Error } {
+    let r: Reader = Reader { src, at: 0u64 }
+    r.magic(MAGIC_CHUNK)?
+    r.version()?
+    let count: u64 = r.u32()?.to_u64()
+    let rows: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(count)
+    for _ in 0..count {
+        let row: Vec<Value> = Vec.with_capacity<Value>(width)
+        for _ in 0..width { row.push(dec_value(mut r)?) }
+        rows.push(row)
+    }
+    r.end()?
+    rows
+}
+
+fn encode_table_root(t: Table, chunks: [[u8; 32]], row_count: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + chunks.len() * 32u64)
+    enc_magic(mut b, MAGIC_TABLE)
+    enc_u32(mut b, FORMAT_VERSION)
+    enc_str(mut b, t.name)
+    enc_u32(mut b, t.columns.len().to_u32())
+    for c in t.columns { enc_column(mut b, c) }
+    enc_u32(mut b, t.pk.to_u32())
+    enc_u32(mut b, chunks.len().to_u32())
+    for h in chunks { enc_hash(mut b, h) }
+    enc_u64(mut b, row_count)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_snapshot(s: Snapshot) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + s.tables.len() * 100u64)
+    enc_magic(mut b, MAGIC_SNAPSHOT)
+    enc_u32(mut b, FORMAT_VERSION)
+    enc_u32(mut b, s.tables.len().to_u32())
+    for t in s.tables { enc_str(mut b, t.name); enc_hash(mut b, t.root) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_table_root(src: [u8]) -> TableRoot fails { Error } {
+    let r: Reader = Reader { src, at: 0u64 }
+    r.magic(MAGIC_TABLE)?
+    r.version()?
+    let name: str = r.str()?
+    let ncols: u64 = r.u32()?.to_u64()
+    if ncols == 0u64 || ncols > 1024u64 { fail Error.Corrupt }
+    let cols: Vec<Column> = Vec.with_capacity<Column>(ncols)
+    for _ in 0..ncols {
+        cols.push(Column { name: r.str()?, ty: dec_type(r.u8()?)? })
+    }
+    let pk: u64 = r.u32()?.to_u64()
+    if pk >= ncols { fail Error.Corrupt }
+    let _ = Table.new(name.clone(), cols.clone(), pk)?
+    let nchunks: u64 = r.u32()?.to_u64()
+    let chunks: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(nchunks)
+    for _ in 0..nchunks { chunks.push(r.hash()?) }
+    let row_count: u64 = r.u64()?
+    r.end()?
+    TableRoot { name, columns: cols, pk, row_count, chunks }
+}
+
+pub fn decode_snapshot(src: [u8]) -> Snapshot fails { Error } {
+    let r: Reader = Reader { src, at: 0u64 }
+    r.magic(MAGIC_SNAPSHOT)?
+    r.version()?
+    let n: u64 = r.u32()?.to_u64()
+    if n > 1_000_000u64 { fail Error.Corrupt }
+    let tables: Vec<SnapshotEntry> = Vec.with_capacity<SnapshotEntry>(n)
+    for _ in 0..n {
+        let name: str = r.str()?
+        if !is_ident(name) { fail Error.Corrupt }
+        if tables.len() > 0u64 && tables[tables.len() - 1u64].name >= name { fail Error.Corrupt }
+        tables.push(SnapshotEntry { name, root: r.hash()? })
+    }
+    r.end()?
+    Snapshot { tables }
+}
+
+/// Decodes a whole table and checks every chunk hash and the row count.
+pub fn decode_table(root_bytes: [u8], chunk_bytes: Vec<Vec<u8>>) -> Table fails { Error } {
+    let root: TableRoot = decode_table_root(root_bytes)?
+    if chunk_bytes.len() != root.chunks.len() { fail Error.Corrupt }
+    let rows: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(root.row_count)
+    for i in 0..chunk_bytes.len() {
+        let h: [u8; 32] = std.hash.blake3(chunk_bytes[i].view_of())
+        if h != root.chunks[i] { fail Error.Corrupt }
+        let part: Vec<Vec<Value>> = decode_chunk_width(chunk_bytes[i].view_of(), root.columns.len())?
+        for row in part { rows.push(row.clone()) }
+    }
+    if rows.len() != root.row_count { fail Error.Corrupt }
+    let t: Table = Table { name: root.name.clone(), columns: root.columns.clone(), pk: root.pk, rows }
+    t.validate()?
+    t
+}
+
+/// Decodes a commit record. The hash is the BLAKE3 of the whole record.
+pub fn encode_commit(c: Commit) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + c.author.len() + c.message.len() + c.parents.len() * 32u64)
+    enc_magic(mut b, MAGIC_COMMIT)
+    enc_u32(mut b, FORMAT_VERSION)
+    enc_hash(mut b, c.root)
+    enc_u32(mut b, c.parents.len().to_u32())
+    for p in c.parents { enc_hash(mut b, p) }
+    enc_str(mut b, c.author)
+    b.push_u64_le(c.time_ns.to_u64())
+    enc_str(mut b, c.message)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_commit(src: [u8]) -> Commit fails { Error } {
+    let r: Reader = Reader { src, at: 0u64 }
+    r.magic(MAGIC_COMMIT)?
+    r.version()?
+    let root: [u8; 32] = r.hash()?
+    let n: u64 = r.u32()?.to_u64()
+    if n > 64u64 { fail Error.Corrupt }
+    let parents: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(n)
+    for _ in 0..n { parents.push(r.hash()?) }
+    let author: str = r.str()?
+    let time_ns: i64 = r.u64()?.to_i64()
+    let message: str = r.str()?
+    r.end()?
+    Commit { root, parents, author, time_ns, message }
+}
+
+pub fn encode_pending(p: Pending) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + p.choices.len() * 4u64)
+    enc_magic(mut b, MAGIC_PENDING)
+    enc_u32(mut b, FORMAT_VERSION)
+    enc_str(mut b, p.branch)
+    enc_hash(mut b, p.ours)
+    enc_hash(mut b, p.theirs)
+    enc_str(mut b, p.author)
+    b.push_u64_le(p.time_ns.to_u64())
+    enc_str(mut b, p.message)
+    enc_u32(mut b, p.choices.len().to_u32())
+    for c in p.choices { b.push_byte(match c { .Unresolved => 0u8, .Ours => 1u8, .Theirs => 2u8 }) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_pending(src: [u8]) -> Pending fails { Error } {
+    let r: Reader = Reader { src, at: 0u64 }
+    r.magic(MAGIC_PENDING)?
+    r.version()?
+    let branch: str = r.str()?
+    let ours: [u8; 32] = r.hash()?
+    let theirs: [u8; 32] = r.hash()?
+    let author: str = r.str()?
+    let time_ns: i64 = r.u64()?.to_i64()
+    let message: str = r.str()?
+    let n: u64 = r.u32()?.to_u64()
+    if n > 1_000_000u64 { fail Error.Corrupt }
+    let choices: Vec<Side> = Vec.with_capacity<Side>(n)
+    for _ in 0..n {
+        let tag: u8 = r.u8()?
+        choices.push(if tag == 0u8 { .Unresolved } else if tag == 1u8 { .Ours } else if tag == 2u8 { .Theirs } else { fail Error.Corrupt })
+    }
+    r.end()?
+    Pending { branch, ours, theirs, author, time_ns, message, choices }
+}
