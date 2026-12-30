@@ -197,6 +197,80 @@ fn read_table_file(path: str) -> Table needs { std.sys.Fs } fails { Error } {
     mut_table
 }
 
+// ---- migration files ------------------------------------------------------
+
+struct MigrationSpec {
+    pub table: str,
+    pub ops: Vec<MigrationOp>,
+}
+
+fn jfield_opt(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { Error } {
+    match (try c.field(key)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn read_json_value(cell: std.json.Cursor, ty: ColType) -> Value fails { Error } {
+    if ty is .Int {
+        .Int(ji64(cell)?)
+    } else if ty is .Text {
+        .Text(jstr(cell)?)
+    } else {
+        let raw: Vec<u8> = std.enc.hex_decode_vec(jstr(cell)?) ?? fail Error.Invalid
+        .Bytes(raw)
+    }
+}
+
+/// Reads one migration file:
+/// {"table":"users","ops":[
+///   {"op":"add","name":"age","type":"int","default":0},
+///   {"op":"drop","name":"tag"},
+///   {"op":"rename","from":"name","to":"full_name"}]}
+/// The add default is optional and defaults to 0, "", or empty bytes.
+fn read_migration_file(path: str) -> MigrationSpec needs { std.sys.Fs } fails { Error } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Error.Io,
+        std.Malformed { .. } => fail Error.Invalid,
+    }
+    let doc: std.json.Cursor = std.json.Cursor.new(text)
+    match (try doc.kind()) {
+        .Ok(k) => if !(k is .Object) { fail Error.Invalid },
+        .Err(_) => fail Error.Invalid,
+    }
+    let table: str = jstr(jfield(doc, "table"))?
+    let ops_node: std.json.Cursor = jfield(doc, "ops")?
+    let ops: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    loop {
+        match (try ops_node.next_elem()) {
+            .Ok(.Some(node)) => {
+                let opname: str = std.text.ascii_lower_str(jstr(jfield(node, "op"))?.trim())
+                if opname == "add" {
+                    let name: str = jstr(jfield(node, "name"))?
+                    let ty: ColType = jtype(jstr(jfield(node, "type"))?)?
+                    let dv: Value = match (jfield_opt(node, "default")?) {
+                        .Some(cell) => read_json_value(cell, ty)?,
+                        .None => default_value(ty),
+                    }
+                    ops.push(.Add { name, ty, default: dv })
+                } else if opname == "drop" {
+                    let name: str = jstr(jfield(node, "name"))?
+                    ops.push(.Drop { name })
+                } else if opname == "rename" {
+                    let from: str = jstr(jfield(node, "from"))?
+                    let to: str = jstr(jfield(node, "to"))?
+                    ops.push(.Rename { from, to })
+                } else {
+                    fail Error.Invalid
+                }
+            }
+            .Ok(.None) => break,
+            .Err(_) => fail Error.Invalid,
+        }
+    }
+    MigrationSpec { table, ops }
+}
+
 // ---- rendering ------------------------------------------------------------
 
 fn column_name(t: Option<Table>, col: u64) -> str {
@@ -647,6 +721,43 @@ fn cmd_show(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     0u8
 }
 
+fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let spec_opt: Option<str> = .None
+    let msg_opt: Option<str> = .None
+    let branch: Option<str> = .None
+    let author_opt: Option<str> = .None
+    let time_opt: Option<i64> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--spec" || a == "--table" { spec_opt = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "-m" || a == "--message" { msg_opt = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--branch" || a == "--on" { branch = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--author" { author_opt = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--time" {
+            let raw: str = opt_value(args, i, a)?
+            time_opt = .Some(std.num.parse_i64(raw) ?? fail Error.Usage)
+            i += 2u64
+        }
+        else if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else { fail Error.Usage }
+    }
+    let spec_path: str = spec_opt ?? fail Error.Usage
+    let msg: str = msg_opt ?? fail Error.Usage
+    if msg.len() == 0u64 { fail Error.Usage }
+    let author: str = author_opt ?? default_author()
+    let time_ns: i64 = time_opt ?? now_ns()
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let spec: MigrationSpec = read_migration_file(spec_path)?
+    let table_name: str = spec.table.clone()
+    let spec_ops: Vec<MigrationOp> = spec.ops.clone()
+    let h: [u8; 32] = repo.migrate_table(branch, table_name, spec_ops, author, time_ns, msg)?
+    out("${hash_hex(h)}\n")?
+    0u8
+}
+
 fn cmd_fsck(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let i: u64 = 0u64
     while i < args.len() {
@@ -683,6 +794,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
     if cmd == "resolve" { return cmd_resolve(rest)? }
     if cmd == "sql" { return cmd_sql(rest)? }
     if cmd == "show" { return cmd_show(rest)? }
+    if cmd == "migrate" { return cmd_migrate(rest)? }
     if cmd == "fsck" { return cmd_fsck(rest)? }
     fail Error.Usage
 }

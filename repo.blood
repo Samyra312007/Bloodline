@@ -465,8 +465,23 @@ pub fn Repo.commit_changes(
         entries = kept
     }
     if !changed { fail Error.NoChanges }
-    entries.sort_by { a, b => a.name.cmp(b.name) }
-    let root_bytes: Vec<u8> = encode_snapshot(Snapshot { tables: entries })
+    r.write_commit_and_ref(target.clone(), parent, entries, author, time_ns, message)?
+}
+
+/// Writes the snapshot root, commit record, and branch ref update. The commit
+/// record and the branch ref move in one kv batch, after all objects exist.
+fn Repo.write_commit_and_ref(
+    mut r: Repo,
+    target: str,
+    parent: Option<[u8; 32]>,
+    entries: Vec<SnapshotEntry>,
+    author: str,
+    time_ns: i64,
+    message: str,
+) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    let sorted: Vec<SnapshotEntry> = entries.clone()
+    sorted.sort_by { a, b => a.name.cmp(b.name) }
+    let root_bytes: Vec<u8> = encode_snapshot(Snapshot { tables: sorted })
     let root_hash: [u8; 32] = r.put_object(root_bytes)?
     let parents: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
     match parent { .Some(p) => parents.push(p), .None => () }
@@ -480,6 +495,43 @@ pub fn Repo.commit_changes(
     batch.put(rk.view_of(), hv.view_of())
     kv_write_batch(mut r.db, batch)?
     ch
+}
+
+/// Changes one table's schema on a branch with an explicit migration plan.
+/// Rows are rewritten under the new schema in a new table root. Older commits
+/// keep pointing at their own table roots, so old snapshots stay readable.
+pub fn Repo.migrate_table(
+    mut r: Repo,
+    branch: Option<str>,
+    table_name: str,
+    ops: Vec<MigrationOp>,
+    author: str,
+    time_ns: i64,
+    message: str,
+) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    if author.len() == 0u64 || message.len() == 0u64 { fail Error.Invalid }
+    if !is_ident(table_name) { fail Error.Invalid }
+    if ops.len() == 0u64 { fail Error.NoChanges }
+    let target: str = match branch {
+        .Some(b) => { if !valid_branch_name(b) { fail Error.Invalid }; b.clone() }
+        .None => r.head_branch()? ?? fail Error.NoCommit,
+    }
+    let parent: [u8; 32] = r.branch_ref(target.clone())? ?? fail Error.NoCommit
+    let entries: Vec<SnapshotEntry> = r.snapshot_at(parent)?.tables.clone()
+    let idx: i64 = find_entry(entries.view_of(), table_name)
+    if idx < 0i64 { fail Error.NotFound }
+    let u: u64 = idx.to_u64()
+    let old_root: [u8; 32] = entries[u].root
+    let root: TableRoot = r.table_root(old_root)?
+    if root.name != table_name { fail Error.Corrupt }
+    let cur: Table = r.load_table(old_root)?
+    let migrated: Table = apply_migration(cur.clone(), ops.view_of())?
+    if migrated == cur { fail Error.NoChanges }
+    let enc: EncodedTable = encode_table(migrated)?
+    if enc.root == old_root { fail Error.NoChanges }
+    put_encoded(mut r, enc)?
+    entries[u].root = enc.root
+    r.write_commit_and_ref(target, .Some(parent), entries, author, time_ns, message)?
 }
 
 /// Walks first parents from `rev`. `limit == 0` means no limit.

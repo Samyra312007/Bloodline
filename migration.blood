@@ -1,0 +1,115 @@
+/// Explicit, safe schema migrations. A migration rewrites one table image
+/// under a new table root. Old table roots and chunks stay in the object store,
+/// so older snapshots keep their original schema and rows.
+namespace bl
+
+@derive(std.Eq, std.Show)
+pub enum MigrationOp {
+    Add { name: str, ty: ColType, default: Value },
+    Drop { name: str },
+    Rename { from: str, to: str },
+}
+
+/// Default cell value used when an added column has no explicit default.
+pub fn default_value(ty: ColType) -> Value {
+    match ty {
+        .Int => .Int(0i64),
+        .Text => .Text(""),
+        .Bytes => .Bytes(Vec.new<u8>()),
+    }
+}
+
+fn default_matches(v: Value, ty: ColType) -> bool {
+    match (ty, v) {
+        (.Int, .Int(_)) | (.Text, .Text(_)) | (.Bytes, .Bytes(_)) => true,
+        _ => false,
+    }
+}
+
+fn col_pos(cols: [Column], name: str) -> i64 {
+    for i in 0..cols.len() {
+        if cols[i].name == name { return i.to_i64() }
+    }
+    -1i64
+}
+
+fn copy_columns(cols: [Column]) -> Vec<Column> {
+    let out: Vec<Column> = Vec.with_capacity<Column>(cols.len())
+    for c in cols { out.push(Column { name: c.name.clone(), ty: c.ty }) }
+    out
+}
+
+fn copy_rows(rows: [Vec<Value>]) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(rows.len())
+    for r in rows {
+        let row: Vec<Value> = Vec.with_capacity<Value>(r.len())
+        for v in r { row.push(v.clone()) }
+        out.push(row)
+    }
+    out
+}
+
+/// Applies migrations in order to a copy of the table and validates the result.
+/// Any failed operation rejects the whole plan; the input table is untouched.
+pub fn apply_migration(t: Table, ops: [MigrationOp]) -> Table fails { Error } {
+    let columns: Vec<Column> = copy_columns(t.columns.view_of())
+    let rows: Vec<Vec<Value>> = copy_rows(t.rows.view_of())
+    let pk: u64 = t.pk
+    // pk is a local copy; it changes when a column before the key is dropped.
+    for oi in 0..ops.len() {
+        match ops[oi] {
+            .Add { name, ty, default } => {
+                if !is_ident(name) { fail Error.Invalid }
+                if col_pos(columns.view_of(), name) >= 0i64 { fail Error.Invalid }
+                if !default_matches(default, ty) { fail Error.Invalid }
+                columns.push(Column { name: name.clone(), ty })
+                let next_rows: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(rows.len())
+                for r in rows {
+                    let row: Vec<Value> = Vec.with_capacity<Value>(r.len() + 1u64)
+                    for v in r { row.push(v.clone()) }
+                    row.push(default.clone())
+                    next_rows.push(row)
+                }
+                rows = next_rows
+            }
+            .Drop { name } => {
+                let idx: i64 = col_pos(columns.view_of(), name)
+                if idx < 0i64 { fail Error.Invalid }
+                let u: u64 = idx.to_u64()
+                if u == pk { fail Error.Invalid }
+                if columns.len() <= 1u64 { fail Error.Invalid }
+                let next_cols: Vec<Column> = Vec.with_capacity<Column>(columns.len() - 1u64)
+                for ci in 0..columns.len() {
+                    if ci != u { next_cols.push(Column { name: columns[ci].name.clone(), ty: columns[ci].ty }) }
+                }
+                let next_rows: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(rows.len())
+                for r in rows {
+                    let row: Vec<Value> = Vec.with_capacity<Value>(r.len() - 1u64)
+                    for ci in 0..r.len() {
+                        if ci != u { row.push(r[ci].clone()) }
+                    }
+                    next_rows.push(row)
+                }
+                columns = next_cols
+                rows = next_rows
+                if u < pk { pk = pk - 1u64 }
+            }
+            .Rename { from, to } => {
+                if !is_ident(to) || from == to { fail Error.Invalid }
+                let idx: i64 = col_pos(columns.view_of(), from)
+                if idx < 0i64 { fail Error.Invalid }
+                if col_pos(columns.view_of(), to) >= 0i64 { fail Error.Invalid }
+                let u: u64 = idx.to_u64()
+                let next_cols: Vec<Column> = Vec.with_capacity<Column>(columns.len())
+                for ci in 0..columns.len() {
+                    if ci == u { next_cols.push(Column { name: to.clone(), ty: columns[ci].ty }) }
+                    else { next_cols.push(Column { name: columns[ci].name.clone(), ty: columns[ci].ty }) }
+                }
+                columns = next_cols
+            }
+        }
+    }
+    let out: Table = Table { name: t.name.clone(), columns, pk, rows }
+    out.validate()?
+    out
+}

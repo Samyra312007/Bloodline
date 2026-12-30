@@ -339,22 +339,24 @@ fn merge_one_table(
             }
         }
         (.Some(b), .Some(o), .Some(t)) => {
-            if !schema_eq(o, b) || !schema_eq(t, b) || !schema_eq(o, t) {
-                if schema_eq(o, b) {
-                    .Some(t.clone())
-                } else if schema_eq(t, b) {
-                    .Some(o.clone())
-                } else if schema_eq(o, t) {
-                    // Both sides made the same schema change. Rows still merge cell by cell.
-                    let rows: Vec<Vec<Value>> = merge_rows(mut ctx, name.clone(), b.rows.view_of(), o.rows.view_of(), t.rows.view_of(), o.columns.len(), o.pk)
-                    .Some(Table { name: o.name.clone(), columns: o.columns.clone(), pk: o.pk, rows })
-                } else {
-                    let side: Side = ctx.choose(name.clone(), .TableSchema, .None, .None, .None, .None, .None)
-                    if side is .Theirs { .Some(t.clone()) } else { .Some(o.clone()) }
-                }
-            } else {
+            if schema_eq(o, b) && schema_eq(t, b) {
                 let rows: Vec<Vec<Value>> = merge_rows(mut ctx, name.clone(), b.rows.view_of(), o.rows.view_of(), t.rows.view_of(), o.columns.len(), o.pk)
                 .Some(Table { name: o.name.clone(), columns: o.columns.clone(), pk: o.pk, rows })
+            } else if o == t {
+                // Both sides ended with the same table, including any schema change.
+                .Some(o.clone())
+            } else if o == b {
+                // Ours did not change this table; take theirs, including a migration.
+                .Some(t.clone())
+            } else if t == b {
+                // Theirs did not change this table; take ours, including a migration.
+                .Some(o.clone())
+            } else {
+                // Two different tables with different schemas relative to the base
+                // cannot be merged row by row without a shared schema. Report it
+                // and let the caller choose a whole side; never pick silently.
+                let side: Side = ctx.choose(name.clone(), .TableSchema, .None, .None, .None, .None, .None)
+                if side is .Theirs { .Some(t.clone()) } else { .Some(o.clone()) }
             }
         }
     }
