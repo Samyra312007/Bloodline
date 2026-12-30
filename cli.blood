@@ -1,0 +1,701 @@
+/// Command-line tool for bl: init, commit, branch, log, diff, merge, resolve,
+/// sql, show, fsck. All data access goes through the library in namespace bl.
+namespace bl
+
+fn usage() -> str {
+    "bl - a small versioned table database\n\nusage: bl [--db DIR] <command> [args]\n\ncommands:\n  init                         create a repository (default dir .bl)\n  commit -m MSG [--table F]... [--delete T]... [--branch B] [--author A]\n                               save table changes; --table reads a JSON table file\n  branch                       list branches\n  branch <name> [from]         create a branch (default from HEAD)\n  branch delete <name>         delete a branch\n  branch switch <name>         move HEAD to a branch\n  switch <name>                move HEAD to a branch\n  log [rev] [-n N]             list commits from HEAD or rev\n  diff [revA] [revB]           compare two versions (default HEAD)\n  merge <rev> [-m MSG] [--on B] three-way merge into B (default HEAD branch)\n  resolve --side ours|theirs [ID] [--all] [--on B]\n                               resolve merge conflicts, one or all\n  sql <rev> <SELECT ...>       run SELECT on a snapshot\n  show [rev] [table]           show commit details, or one table\n  fsck                         verify every hash and link\n\ncommon flags: --db DIR (or BL_DB), --author NAME (or BL_AUTHOR), --time NS\n"
+}
+
+fn out(s: str) needs { std.sys.Stdio } fails { Error } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(s))) {
+        .Ok(_) => (),
+        .Err(_) => fail Error.Io,
+    }
+}
+
+fn err_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? }
+    ()
+}
+
+fn error_label(e: Error) -> str {
+    match e {
+        .Io => "i/o error",
+        .Corrupt => "corrupt object or record",
+        .NotFound => "not found",
+        .Invalid => "invalid input",
+        .AlreadyExists => "already exists",
+        .NoChanges => "no changes to commit",
+        .NoCommit => "branch has no commit yet",
+        .Unsupported => "unsupported format version",
+        .NotInitialized => "not a bl repository; run bl init",
+        .Locked => "repository is locked by another writer",
+        .Sql => "SQL error or non-SELECT statement",
+        .Usage => "bad arguments; run bl --help",
+    }
+}
+
+fn opt_value(args: [str], i: u64, flag: str) -> str fails { Error } {
+    if i + 1u64 >= args.len() { fail Error.Usage }
+    args[i + 1u64].clone()
+}
+
+fn db_dir(args: [str]) -> str needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if (args[i] == "--db" || args[i] == "-d") && i + 1u64 < args.len() { return args[i + 1u64].clone() }
+        i += 1u64
+    }
+    match std.sys.Env.var("BL_DB") {
+        .Some(v) => v,
+        .None => ".bl",
+    }
+}
+
+fn default_author() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BL_AUTHOR") {
+        .Some(v) => v,
+        .None => match std.sys.Env.var("USER") {
+            .Some(v) => v,
+            .None => "unknown",
+        },
+    }
+}
+
+fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+fn short_hash(h: [u8; 32]) -> str {
+    let s: str = hash_hex(h)
+    s[0u64..12u64].clone()
+}
+
+fn parse_side(s: str) -> Side fails { Error } {
+    match s {
+        "ours" => .Ours,
+        "theirs" => .Theirs,
+        _ => fail Error.Usage,
+    }
+}
+
+fn side_text(s: Side) -> str {
+    match s {
+        .Ours => "ours",
+        .Theirs => "theirs",
+        .Unresolved => "unresolved",
+    }
+}
+
+fn status_text(s: MergeStatus) -> str {
+    match s {
+        .UpToDate => "up to date",
+        .FastForward => "fast-forward",
+        .Merged => "merged",
+        .Conflicts => "conflicts",
+    }
+}
+
+// ---- JSON table files -----------------------------------------------------
+
+fn jfield(c: std.json.Cursor, key: str) -> std.json.Cursor fails { Error } {
+    match (try c.field(key)) {
+        .Ok(v) => v,
+        .Err(_) => fail Error.Invalid,
+    }
+}
+
+fn jstr(c: std.json.Cursor) -> str fails { Error } {
+    match (try c.as_str()) {
+        .Ok(v) => v,
+        .Err(_) => fail Error.Invalid,
+    }
+}
+
+fn ji64(c: std.json.Cursor) -> i64 fails { Error } {
+    match (try c.as_i64()) {
+        .Ok(v) => v,
+        .Err(_) => fail Error.Invalid,
+    }
+}
+
+fn jtype(s: str) -> ColType fails { Error } {
+    let low: str = std.text.ascii_lower_str(s.trim())
+    if low == "int" || low == "integer" { .Int }
+    else if low == "text" || low == "str" || low == "string" { .Text }
+    else if low == "bytes" || low == "blob" { .Bytes }
+    else { fail Error.Invalid }
+}
+
+/// Reads one table file:
+/// {"name":"users","columns":[{"name":"id","type":"int"},...],
+///  "pk":0,"rows":[[1,"Ada","0a0b"],...]}
+/// The "pk" field is optional and defaults to column 0. Bytes are hex strings.
+fn read_table_file(path: str) -> Table needs { std.sys.Fs } fails { Error } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Error.Io,
+        std.Malformed { .. } => fail Error.Invalid,
+    }
+    let doc: std.json.Cursor = std.json.Cursor.new(text)
+    match (try doc.kind()) {
+        .Ok(k) => if !(k is .Object) { fail Error.Invalid },
+        .Err(_) => fail Error.Invalid,
+    }
+    let name: str = jstr(jfield(doc, "name"))?
+    let cols_node: std.json.Cursor = jfield(doc, "columns")?
+    let cols: Vec<Column> = Vec.new<Column>()
+    loop {
+        match (try cols_node.next_elem()) {
+            .Ok(.Some(el)) => {
+                let cname: str = jstr(jfield(el, "name"))?
+                let cty: ColType = jtype(jstr(jfield(el, "type"))?)?
+                cols.push(Column { name: cname, ty: cty })
+            }
+            .Ok(.None) => break,
+            .Err(_) => fail Error.Invalid,
+        }
+    }
+    let pk: u64 = 0u64
+    match (try doc.opt_u64("pk")) {
+        .Ok(.Some(v)) => pk = v,
+        .Ok(.None) => (),
+        .Err(_) => fail Error.Invalid,
+    }
+    let mut_table: Table = Table.new(name, cols.clone(), pk)?
+    let rows_node: std.json.Cursor = jfield(doc, "rows")?
+    loop {
+        match (try rows_node.next_elem()) {
+            .Ok(.Some(row_node)) => {
+                let rn: std.json.Cursor = row_node.clone()
+                let row: Vec<Value> = Vec.with_capacity<Value>(cols.len())
+                let ci: u64 = 0u64
+                loop {
+                    match (try rn.next_elem()) {
+                        .Ok(.Some(cell)) => {
+                            if ci >= cols.len() { fail Error.Invalid }
+                            if cols[ci].ty is .Int {
+                                row.push(.Int(ji64(cell)?))
+                            } else if cols[ci].ty is .Text {
+                                row.push(.Text(jstr(cell)?))
+                            } else {
+                                let hex_text: str = jstr(cell)?
+                                let raw: Vec<u8> = std.enc.hex_decode_vec(hex_text) ?? fail Error.Invalid
+                                row.push(.Bytes(raw))
+                            }
+                            ci = ci + 1u64
+                        }
+                        .Ok(.None) => break,
+                        .Err(_) => fail Error.Invalid,
+                    }
+                }
+                mut_table.put(row)?
+            }
+            .Ok(.None) => break,
+            .Err(_) => fail Error.Invalid,
+        }
+    }
+    mut_table
+}
+
+// ---- rendering ------------------------------------------------------------
+
+fn column_name(t: Option<Table>, col: u64) -> str {
+    match t {
+        .Some(x) => if col < x.columns.len() { "\"${x.columns[col].name}\"" } else { "column ${col}" },
+        .None => "column ${col}",
+    }
+}
+
+fn find_table_local(tables: [Table], name: str) -> Option<Table> {
+    for t in tables { if t.name == name { return .Some(t.clone()) } }
+    .None
+}
+
+fn conflict_text(c: Conflict, tables: [Table]) -> str {
+    let t: Option<Table> = find_table_local(tables, c.table)
+    let s: str = "  #${c.ordinal} ${c.table}: "
+    match c.kind {
+        .Cell => {
+            let key: str = match c.key { .Some(k) => value_display(k), .None => "?" }
+            let cn: str = column_name(t, c.column ?? 0u64)
+            let b: str = match c.base { .Some(k) => value_display(k), .None => "none" }
+            let o: str = match c.ours { .Some(k) => value_display(k), .None => "none" }
+            let th: str = match c.theirs { .Some(k) => value_display(k), .None => "none" }
+            s.push("cell ${key} ${cn}: base=${b} ours=${o} theirs=${th}")
+        }
+        .RowDelete => {
+            let key: str = match c.key { .Some(k) => value_display(k), .None => "?" }
+            s.push("row ${key} is deleted on one side and changed on the other")
+        }
+        .TableDelete => s.push("table is deleted on one side and changed on the other"),
+        .TableSchema => s.push("table schema differs on both sides"),
+    }
+    s
+}
+
+fn diff_text(d: Diff) -> str {
+    let out_s: str = ""
+    if d.tables.len() == 0u64 { return "no changes\n" }
+    for ti in 0..d.tables.len() {
+        let td: TableDiff = d.tables[ti].clone()
+        match td.change {
+            .Added => out_s.push("table ${td.table} (added)\n"),
+            .Removed => out_s.push("table ${td.table} (removed)\n"),
+            .Changed => out_s.push("table ${td.table} (changed)\n"),
+        }
+        if td.schema_changed { out_s.push("  schema changed\n") }
+        for ri in 0..td.rows.len() {
+            let rd: RowDiff = td.rows[ri].clone()
+            let added: bool = true
+            let removed: bool = true
+            for ci in 0..rd.cells.len() {
+                if rd.cells[ci].before is .Some { added = false }
+                if rd.cells[ci].after is .Some { removed = false }
+            }
+            if added {
+                out_s.push("  + ${value_display(rd.key)}")
+                for ci in 0..rd.cells.len() {
+                    let v: str = match rd.cells[ci].after { .Some(x) => value_display(x), .None => "none" }
+                    out_s.push(" ${rd.cells[ci].column}=${v}")
+                }
+                out_s.push("\n")
+            } else if removed {
+                out_s.push("  - ${value_display(rd.key)}")
+                for ci in 0..rd.cells.len() {
+                    let v: str = match rd.cells[ci].before { .Some(x) => value_display(x), .None => "none" }
+                    out_s.push(" ${rd.cells[ci].column}=${v}")
+                }
+                out_s.push("\n")
+            } else {
+                out_s.push("  ~ ${value_display(rd.key)}")
+                for ci in 0..rd.cells.len() {
+                    let b: str = match rd.cells[ci].before { .Some(x) => value_display(x), .None => "none" }
+                    let a: str = match rd.cells[ci].after { .Some(x) => value_display(x), .None => "none" }
+                    out_s.push(" c${rd.cells[ci].column}: ${b} -> ${a};")
+                }
+                out_s.push("\n")
+            }
+        }
+    }
+    out_s
+}
+
+fn table_text(t: Table) -> str {
+    let s: str = ""
+    for i in 0..t.columns.len() {
+        if i > 0u64 { s.push("\t") }
+        s.push(t.columns[i].name.clone())
+    }
+    s.push("\n")
+    for ri in 0..t.rows.len() {
+        for ci in 0..t.rows[ri].len() {
+            if ci > 0u64 { s.push("\t") }
+            s.push(value_plain(t.rows[ri][ci]))
+        }
+        s.push("\n")
+    }
+    s
+}
+
+fn commit_text(ci: CommitInfo) -> str {
+    let s: str = "commit ${hash_hex(ci.hash)}\n"
+    s.push("Author: ${ci.commit.author}\n")
+    s.push("Time: ${ci.commit.time_ns}\n")
+    if ci.commit.parents.len() > 0u64 {
+        s.push("Parents:")
+        for i in 0..ci.commit.parents.len() { s.push(" ${short_hash(ci.commit.parents[i])}") }
+        s.push("\n")
+    }
+    s.push("Message: ${ci.commit.message}\n")
+    s
+}
+
+// ---- commands -------------------------------------------------------------
+
+fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.init(dir.clone())?
+    defer repo.close()?
+    out("initialized empty bl repository in ${dir}\n")?
+    0u8
+}
+
+fn cmd_commit(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let files: Vec<str> = Vec.new<str>()
+    let deletes: Vec<str> = Vec.new<str>()
+    let message: Option<str> = .None
+    let author_opt: Option<str> = .None
+    let branch: Option<str> = .None
+    let time_opt: Option<i64> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-m" || a == "--message" { message = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--table" { files.push(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--delete" { deletes.push(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--branch" || a == "--on" { branch = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--author" { author_opt = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--time" {
+            let raw: str = opt_value(args, i, a)?
+            time_opt = .Some(std.num.parse_i64(raw) ?? fail Error.Usage)
+            i += 2u64
+        }
+        else if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else { fail Error.Usage }
+    }
+    let msg: str = message ?? fail Error.Usage
+    if msg.len() == 0u64 { fail Error.Usage }
+    let author: str = author_opt ?? default_author()
+    let time_ns: i64 = time_opt ?? now_ns()
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let puts: Vec<Table> = Vec.with_capacity<Table>(files.len())
+    for fi in 0..files.len() { puts.push(read_table_file(files[fi])?) }
+    let h: [u8; 32] = repo.commit_changes(branch, puts, deletes, author, time_ns, msg)?
+    out("${hash_hex(h)}\n")?
+    0u8
+}
+
+fn print_branches(mut repo: Repo) -> () needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let items: Vec<BranchInfo> = repo.list_branches()?
+    for i in 0..items.len() {
+        let mark: str = if items[i].current { "*" } else { " " }
+        let tail: str = match items[i].commit { .Some(h) => short_hash(h), .None => "(no commits)" }
+        out("${mark} ${items[i].name} ${tail}\n")?
+    }
+    ()
+}
+
+fn cmd_branch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let pos: Vec<str> = Vec.new<str>()
+    let from_opt: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--from" { from_opt = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else { pos.push(a); i += 1u64 }
+    }
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    if pos.len() == 0u64 || pos[0] == "list" {
+        print_branches(mut repo)?
+        return 0u8
+    }
+    if pos[0] == "delete" || pos[0] == "-d" {
+        if pos.len() < 2u64 { fail Error.Usage }
+        repo.delete_branch(pos[1].clone())?
+        out("deleted branch ${pos[1]}\n")?
+        return 0u8
+    }
+    if pos[0] == "switch" {
+        if pos.len() < 2u64 { fail Error.Usage }
+        let h: [u8; 32] = repo.switch_branch(pos[1].clone())?
+        out("switched to ${pos[1]} (${short_hash(h)})\n")?
+        return 0u8
+    }
+    let name: str = if pos[0] == "new" {
+        if pos.len() < 2u64 { fail Error.Usage }
+        pos[1].clone()
+    } else { pos[0].clone() }
+    let from: Option<str> = match from_opt {
+        .Some(x) => .Some(x),
+        .None => if pos.len() > 2u64 { .Some(pos[2].clone()) } else if pos[0] != "new" && pos.len() > 1u64 { .Some(pos[1].clone()) } else { .None },
+    }
+    let h: [u8; 32] = repo.create_branch(name.clone(), from)?
+    out("created branch ${name} at ${short_hash(h)}\n")?
+    0u8
+}
+
+fn cmd_switch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let name: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else if name is .None { name = .Some(a); i += 1u64 }
+        else { fail Error.Usage }
+    }
+    let target: str = name ?? fail Error.Usage
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let h: [u8; 32] = repo.switch_branch(target.clone())?
+    out("switched to ${target} (${short_hash(h)})\n")?
+    0u8
+}
+
+fn cmd_log(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let rev: Option<str> = .None
+    let limit: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-n" {
+            let raw: str = opt_value(args, i, a)?
+            limit = std.num.parse_u64(raw) ?? fail Error.Usage
+            i += 2u64
+        }
+        else if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else if rev is .None { rev = .Some(a); i += 1u64 }
+        else { fail Error.Usage }
+    }
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let r: str = rev ?? "HEAD"
+    let items: Vec<CommitInfo> = repo.log(r, limit)?
+    for j in 0..items.len() {
+        out("${commit_text(items[j].clone())}\n")?
+    }
+    0u8
+}
+
+fn cmd_diff(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let pos: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else { pos.push(a); i += 1u64 }
+    }
+    if pos.len() > 2u64 { fail Error.Usage }
+    let a_rev: str = if pos.len() >= 1u64 { pos[0].clone() } else { "HEAD" }
+    let b_rev: str = if pos.len() >= 2u64 { pos[1].clone() } else { "HEAD" }
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let ah: [u8; 32] = repo.resolve(a_rev)?
+    let bh: [u8; 32] = repo.resolve(b_rev)?
+    let at: Vec<Table> = repo.load_tables_at(ah)?
+    let bt: Vec<Table> = repo.load_tables_at(bh)?
+    let d: Diff = diff_tables(at.view_of(), bt.view_of())
+    out(diff_text(d))?
+    0u8
+}
+
+fn finish_outcome(o: MergeOutcome, target: str) -> () needs { std.sys.Stdio } fails { Error } {
+    out("${status_text(o.status)}: ${target} at ${hash_hex(o.commit)}\n")?
+    ()
+}
+
+fn cmd_merge(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let pos: Vec<str> = Vec.new<str>()
+    let target_opt: Option<str> = .None
+    let msg_opt: Option<str> = .None
+    let author_opt: Option<str> = .None
+    let time_opt: Option<i64> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--on" || a == "--branch" { target_opt = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "-m" || a == "--message" { msg_opt = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--author" { author_opt = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--time" {
+            let raw: str = opt_value(args, i, a)?
+            time_opt = .Some(std.num.parse_i64(raw) ?? fail Error.Usage)
+            i += 2u64
+        }
+        else if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else { pos.push(a); i += 1u64 }
+    }
+    if pos.len() != 1u64 { fail Error.Usage }
+    let source: str = pos[0].clone()
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let target: str = target_opt ?? (repo.head_branch()? ?? fail Error.NoCommit)
+    let source_hash: [u8; 32] = repo.resolve(source.clone())?
+    let source_rev: str = hash_hex(source_hash)
+    let author: str = author_opt ?? default_author()
+    let time_ns: i64 = time_opt ?? now_ns()
+    let msg: str = msg_opt ?? "merge ${source}"
+    let preview: MergePreview = repo.merge_preview(target.clone(), source_rev.clone(), [])?
+    if preview.status is .Conflicts {
+        let choices: Vec<Side> = Vec.with_capacity<Side>(preview.conflicts.len())
+        for _ in 0..preview.conflicts.len() { choices.push(Side.Unresolved) }
+        repo.save_pending(Pending {
+            branch: target.clone(), ours: preview.ours, theirs: preview.theirs,
+            author, time_ns, message: msg, choices,
+        })?
+        out("merge has ${preview.conflicts.len()} conflict(s); branch ${target} is unchanged\n")?
+        for ci in 0..preview.conflicts.len() {
+            out("${conflict_text(preview.conflicts[ci].clone(), preview.tables.view_of())}\n")?
+        }
+        out("resolve with: bl resolve --side ours|theirs --all   (or bl resolve --side ours <id>)\n")?
+        return 2u8
+    }
+    let o: MergeOutcome = repo.finalize_merge(target.clone(), source_rev, [], author, time_ns, msg)?
+    finish_outcome(o, target)?
+    0u8
+}
+
+fn print_pending_conflicts(p: Pending, preview: MergePreview) -> () needs { std.sys.Stdio } fails { Error } {
+    out("merge has ${preview.conflicts.len()} unresolved conflict(s); branch ${p.branch} is unchanged\n")?
+    for ci in 0..preview.conflicts.len() {
+        out("${conflict_text(preview.conflicts[ci].clone(), preview.tables.view_of())}\n")?
+    }
+    out("resolve with: bl resolve --side ours|theirs --all   (or bl resolve --side ours <id>)\n")?
+    ()
+}
+
+fn cmd_resolve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let side_opt: Option<Side> = .None
+    let target_opt: Option<str> = .None
+    let all: bool = false
+    let id_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--side" { side_opt = .Some(parse_side(opt_value(args, i, a)?)?); i += 2u64 }
+        else if a == "--on" || a == "--branch" { target_opt = .Some(opt_value(args, i, a)?); i += 2u64 }
+        else if a == "--all" { all = true; i += 1u64 }
+        else if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else if id_opt is .None {
+            let raw: str = a.clone()
+            id_opt = .Some(std.num.parse_u64(raw) ?? fail Error.Usage)
+            i += 1u64
+        }
+        else { fail Error.Usage }
+    }
+    let side: Side = side_opt ?? fail Error.Usage
+    if !all && id_opt is .None { fail Error.Usage }
+    if all && id_opt is .Some { fail Error.Usage }
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let target: str = target_opt ?? (repo.head_branch()? ?? fail Error.NoCommit)
+    let p: Pending = repo.load_pending(target.clone())? ?? fail Error.NotFound
+    let choices: Vec<Side> = p.choices.clone()
+    if all {
+        for i in 0..choices.len() { if choices[i] is .Unresolved { choices[i] = side } }
+    } else {
+        let id: u64 = id_opt ?? 0u64
+        if id >= choices.len() { fail Error.Usage }
+        choices[id] = side
+    }
+    let source_rev: str = hash_hex(p.theirs)
+    let preview: MergePreview = repo.merge_preview(target.clone(), source_rev.clone(), choices.clone())?
+    if preview.status is .Conflicts {
+        repo.save_pending(Pending {
+            branch: p.branch.clone(), ours: p.ours, theirs: p.theirs,
+            author: p.author.clone(), time_ns: p.time_ns, message: p.message.clone(), choices,
+        })?
+        print_pending_conflicts(p, preview)?
+        return 2u8
+    }
+    let o: MergeOutcome = repo.finalize_merge(target.clone(), source_rev, choices.clone(), p.author.clone(), p.time_ns, p.message.clone())?
+    repo.clear_pending(target.clone())?
+    finish_outcome(o, target)?
+    0u8
+}
+
+fn cmd_sql(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let pos: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else { pos.push(a); i += 1u64 }
+    }
+    if pos.len() < 2u64 { fail Error.Usage }
+    let rev: str = pos[0].clone()
+    let q: str = ""
+    for j in 1u64..pos.len() {
+        if j > 1u64 { q.push(" ") }
+        q.push(pos[j].clone())
+    }
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let h: [u8; 32] = repo.resolve(rev)?
+    let tables: Vec<Table> = repo.load_tables_at(h)?
+    let answer: QueryTable = run_select(tables.view_of(), q)?
+    out(answer.to_tsv())?
+    0u8
+}
+
+fn cmd_show(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let pos: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else { pos.push(a); i += 1u64 }
+    }
+    if pos.len() > 2u64 { fail Error.Usage }
+    let rev: str = if pos.len() >= 1u64 { pos[0].clone() } else { "HEAD" }
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let h: [u8; 32] = repo.resolve(rev)?
+    let c: Commit = repo.read_commit(h)?
+    out(commit_text(CommitInfo { hash: h, commit: c }))?
+    if pos.len() == 2u64 {
+        let t: Table = repo.table_at(h, pos[1].clone())?
+        out("\n${table_text(t)}")?
+    } else {
+        let snap: Snapshot = repo.snapshot_at(h)?
+        out("\nTables:\n")?
+        for ti in 0..snap.tables.len() {
+            let root: TableRoot = repo.table_root(snap.tables[ti].root)?
+            out("  ${root.name} root=${short_hash(snap.tables[ti].root)} rows=${root.row_count} chunks=${root.chunks.len()}\n")?
+        }
+    }
+    0u8
+}
+
+fn cmd_fsck(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else { fail Error.Usage }
+    }
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let r: FsckReport = repo.fsck()?
+    out("ok: ${r.objects} objects, ${r.commits} commits, ${r.branches} branches, ${r.tables} tables, ${r.rows} rows, ${r.pending} pending, ${r.orphans} unreachable objects\n")?
+    0u8
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    if args.len() < 1u64 {
+        out(usage())?
+        return 0u8
+    }
+    let cmd: str = args[0].clone()
+    let rest: [str] = args[1u64..args.len()]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        out(usage())?
+        return 0u8
+    }
+    if cmd == "init" { return cmd_init(rest)? }
+    if cmd == "commit" { return cmd_commit(rest)? }
+    if cmd == "branch" { return cmd_branch(rest)? }
+    if cmd == "switch" { return cmd_switch(rest)? }
+    if cmd == "log" { return cmd_log(rest)? }
+    if cmd == "diff" { return cmd_diff(rest)? }
+    if cmd == "merge" { return cmd_merge(rest)? }
+    if cmd == "resolve" { return cmd_resolve(rest)? }
+    if cmd == "sql" { return cmd_sql(rest)? }
+    if cmd == "show" { return cmd_show(rest)? }
+    if cmd == "fsck" { return cmd_fsck(rest)? }
+    fail Error.Usage
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        match (try run(args)) {
+            .Ok(code) => code,
+            .Err(e) => {
+                err_out("bl: ${error_label(e)}\n")
+                1u8
+            }
+        }
+    }
+}
