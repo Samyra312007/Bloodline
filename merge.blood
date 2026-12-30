@@ -1,0 +1,377 @@
+/// Diff and three-way merge. Merge rules are the product: this file is the
+/// single place where a change is kept, combined, or reported as a conflict.
+namespace bl
+
+pub struct CellDiff {
+    pub column: u64,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+}
+
+pub struct RowDiff {
+    pub key: Value,
+    pub cells: Vec<CellDiff>,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TableChange { Added, Removed, Changed }
+
+pub struct TableDiff {
+    pub table: str,
+    pub change: TableChange,
+    pub schema_changed: bool,
+    pub rows: Vec<RowDiff>,
+}
+
+pub struct Diff {
+    pub tables: Vec<TableDiff>,
+}
+
+pub struct MergeResult {
+    pub tables: Vec<Table>,
+    pub conflicts: Vec<Conflict>,
+}
+
+fn table_at(tables: [Table], name: str) -> Option<Table> {
+    for t in tables {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+fn str_at(items: [str], i: u64) -> str {
+    items[i].clone()
+}
+
+fn union_table_names(a: [Table], b: [Table], c: [Table]) -> Vec<str> {
+    let names: Vec<str> = Vec.new<str>()
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let ic: u64 = 0u64
+    loop {
+        let best: Option<str> = .None
+        if ia < a.len() {
+            let x: str = a[ia].name.clone()
+            let take: bool = match best { .None => true, .Some(y) => x < y }
+            if take { best = .Some(x) }
+        }
+        if ib < b.len() {
+            let x: str = b[ib].name.clone()
+            let take: bool = match best { .None => true, .Some(y) => x < y }
+            if take { best = .Some(x) }
+        }
+        if ic < c.len() {
+            let x: str = c[ic].name.clone()
+            let take: bool = match best { .None => true, .Some(y) => x < y }
+            if take { best = .Some(x) }
+        }
+        let name: str = match best { .Some(x) => x.clone(), .None => break }
+        names.push(name.clone())
+        if ia < a.len() && a[ia].name == name { ia += 1u64 }
+        if ib < b.len() && b[ib].name == name { ib += 1u64 }
+        if ic < c.len() && c[ic].name == name { ic += 1u64 }
+    }
+    names
+}
+
+// ---- diff -----------------------------------------------------------------
+
+fn all_cells(row: [Value], before: bool) -> Vec<CellDiff> {
+    let cells: Vec<CellDiff> = Vec.with_capacity<CellDiff>(row.len())
+    for c in 0..row.len() {
+        cells.push(CellDiff {
+            column: c,
+            before: if before { .Some(row[c].clone()) } else { .None },
+            after: if before { .None } else { .Some(row[c].clone()) },
+        })
+    }
+    cells
+}
+
+fn diff_rows_same_schema(a: Table, b: Table) -> Vec<RowDiff> {
+    let out: Vec<RowDiff> = Vec.new<RowDiff>()
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let pk: u64 = a.pk
+    while ia < a.rows.len() || ib < b.rows.len() {
+        if ib >= b.rows.len() || (ia < a.rows.len() && value_cmp(a.rows[ia][pk], b.rows[ib][pk]) is .Less) {
+            out.push(RowDiff { key: a.rows[ia][pk].clone(), cells: all_cells(a.rows[ia].view_of(), true) })
+            ia += 1u64
+        } else if ia >= a.rows.len() || value_cmp(b.rows[ib][pk], a.rows[ia][pk]) is .Less {
+            out.push(RowDiff { key: b.rows[ib][pk].clone(), cells: all_cells(b.rows[ib].view_of(), false) })
+            ib += 1u64
+        } else {
+            let cells: Vec<CellDiff> = Vec.new<CellDiff>()
+            let width: u64 = if a.columns.len() < b.columns.len() { a.columns.len() } else { b.columns.len() }
+            for c in 0..width {
+                if !(a.rows[ia][c] == b.rows[ib][c]) {
+                    cells.push(CellDiff { column: c, before: .Some(a.rows[ia][c].clone()), after: .Some(b.rows[ib][c].clone()) })
+                }
+            }
+            if cells.len() > 0u64 { out.push(RowDiff { key: a.rows[ia][pk].clone(), cells }) }
+            ia += 1u64
+            ib += 1u64
+        }
+    }
+    out
+}
+
+fn diff_one_table(a: Option<Table>, b: Option<Table>, name: str, mut out: Vec<TableDiff>) {
+    match (a, b) {
+        (.None, .None) => ()
+        (.None, .Some(bt)) => {
+            let rows: Vec<RowDiff> = Vec.new<RowDiff>()
+            for row in bt.rows { rows.push(RowDiff { key: row[bt.pk].clone(), cells: all_cells(row.view_of(), false) }) }
+            out.push(TableDiff { table: name.clone(), change: .Added, schema_changed: false, rows })
+        }
+        (.Some(at), .None) => {
+            let rows: Vec<RowDiff> = Vec.new<RowDiff>()
+            for row in at.rows { rows.push(RowDiff { key: row[at.pk].clone(), cells: all_cells(row.view_of(), true) }) }
+            out.push(TableDiff { table: name.clone(), change: .Removed, schema_changed: false, rows })
+        }
+        (.Some(at), .Some(bt)) => {
+            if at.name == bt.name && schema_eq(at, bt) {
+                let rows: Vec<RowDiff> = diff_rows_same_schema(at, bt)
+                if rows.len() > 0u64 { out.push(TableDiff { table: name.clone(), change: .Changed, schema_changed: false, rows }) }
+            } else {
+                let rows: Vec<RowDiff> = Vec.new<RowDiff>()
+                for row in at.rows { rows.push(RowDiff { key: row[at.pk].clone(), cells: all_cells(row.view_of(), true) }) }
+                for row in bt.rows { rows.push(RowDiff { key: row[bt.pk].clone(), cells: all_cells(row.view_of(), false) }) }
+                out.push(TableDiff { table: name.clone(), change: .Changed, schema_changed: true, rows })
+            }
+        }
+    }
+}
+
+/// Row-level and cell-level diff between two snapshots.
+pub fn diff_tables(a: [Table], b: [Table]) -> Diff {
+    let names: Vec<str> = union_table_names(a, b, [])
+    let out: Vec<TableDiff> = Vec.new<TableDiff>()
+    for name in names {
+        diff_one_table(table_at(a, name), table_at(b, name), name.clone(), mut out)
+    }
+    Diff { tables: out }
+}
+
+// ---- merge ----------------------------------------------------------------
+
+struct MergeCtx {
+    choices: [Side],
+    next: u64,
+    conflicts: Vec<Conflict>,
+}
+
+fn MergeCtx.choose(
+    mut c: MergeCtx,
+    table: str,
+    kind: ConflictKind,
+    key: Option<Value>,
+    column: Option<u64>,
+    base: Option<Value>,
+    ours: Option<Value>,
+    theirs: Option<Value>,
+) -> Side {
+    let ordinal: u64 = c.next
+    c.next += 1u64
+    let picked: Side = if ordinal < c.choices.len() { c.choices[ordinal] } else { .Unresolved }
+    if picked is .Unresolved {
+        c.conflicts.push(Conflict {
+            ordinal, table: table.clone(), kind, key: key.clone(), column,
+            base: base.clone(), ours: ours.clone(), theirs: theirs.clone(),
+        })
+        .Unresolved
+    } else {
+        picked
+    }
+}
+
+fn seek_row(rows: [Vec<Value>], at: u64, pk: u64, key: Value) -> (Option<Vec<Value>>, u64) {
+    let i: u64 = at
+    while i < rows.len() && value_cmp(rows[i][pk], key) is .Less { i += 1u64 }
+    if i < rows.len() && value_cmp(rows[i][pk], key) is .Equal {
+        (.Some(rows[i].clone()), i + 1u64)
+    } else {
+        (.None, i)
+    }
+}
+
+fn union_row_keys(base: [Vec<Value>], ours: [Vec<Value>], theirs: [Vec<Value>], pk: u64) -> Vec<Value> {
+    let keys: Vec<Value> = Vec.new<Value>()
+    let ib: u64 = 0u64
+    let io: u64 = 0u64
+    let it: u64 = 0u64
+    loop {
+        let best: Option<Value> = .None
+        if ib < base.len() {
+            let x: Value = base[ib][pk].clone()
+            let take: bool = match best { .None => true, .Some(y) => value_cmp(x, y) is .Less }
+            if take { best = .Some(x) }
+        }
+        if io < ours.len() {
+            let x: Value = ours[io][pk].clone()
+            let take: bool = match best { .None => true, .Some(y) => value_cmp(x, y) is .Less }
+            if take { best = .Some(x) }
+        }
+        if it < theirs.len() {
+            let x: Value = theirs[it][pk].clone()
+            let take: bool = match best { .None => true, .Some(y) => value_cmp(x, y) is .Less }
+            if take { best = .Some(x) }
+        }
+        let key: Value = match best { .Some(k) => k.clone(), .None => break }
+        keys.push(key.clone())
+        if ib < base.len() && value_cmp(base[ib][pk], key) is .Equal { ib += 1u64 }
+        if io < ours.len() && value_cmp(ours[io][pk], key) is .Equal { io += 1u64 }
+        if it < theirs.len() && value_cmp(theirs[it][pk], key) is .Equal { it += 1u64 }
+    }
+    keys
+}
+
+/// Merges sorted rows. Clean changes from either side are kept. A cell changed
+/// on both sides, or a delete against a change, is passed to `ctx.choose`.
+fn merge_rows(
+    mut ctx: MergeCtx,
+    table: str,
+    base: [Vec<Value>],
+    ours: [Vec<Value>],
+    theirs: [Vec<Value>],
+    width: u64,
+    pk: u64,
+) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = Vec.new<Vec<Value>>()
+    let keys: Vec<Value> = union_row_keys(base, ours, theirs, pk)
+    let ib: u64 = 0u64
+    let io: u64 = 0u64
+    let it: u64 = 0u64
+    for key in keys {
+        let (brow, nb): (Option<Vec<Value>>, u64) = seek_row(base, ib, pk, key)
+        let (orow, no): (Option<Vec<Value>>, u64) = seek_row(ours, io, pk, key)
+        let (trow, nt): (Option<Vec<Value>>, u64) = seek_row(theirs, it, pk, key)
+        ib = nb
+        io = no
+        it = nt
+        match (brow, orow, trow) {
+            (.None, .None, .None) => ()
+            (.None, .Some(o), .None) => out.push(o)
+            (.None, .None, .Some(t)) => out.push(t)
+            (.None, .Some(o), .Some(t)) => {
+                let row: Vec<Value> = Vec.with_capacity<Value>(width)
+                for c in 0..width {
+                    if o[c] == t[c] {
+                        row.push(o[c].clone())
+                    } else {
+                        let side: Side = ctx.choose(table.clone(), .Cell, .Some(key.clone()), .Some(c), .None, .Some(o[c].clone()), .Some(t[c].clone()))
+                        if side is .Theirs { row.push(t[c].clone()) } else { row.push(o[c].clone()) }
+                    }
+                }
+                out.push(row)
+            }
+            (.Some(b), .None, .None) => { let _ = b }
+            (.Some(b), .None, .Some(t)) => {
+                if !(t == b) {
+                    let side: Side = ctx.choose(table.clone(), .RowDelete, .Some(key.clone()), .None, .None, .None, .None)
+                    if !(side is .Ours) { out.push(t) }
+                }
+            }
+            (.Some(b), .Some(o), .None) => {
+                if !(o == b) {
+                    let side: Side = ctx.choose(table.clone(), .RowDelete, .Some(key.clone()), .None, .None, .None, .None)
+                    if !(side is .Theirs) { out.push(o) }
+                }
+            }
+            (.Some(b), .Some(o), .Some(t)) => {
+                let row: Vec<Value> = Vec.with_capacity<Value>(width)
+                for c in 0..width {
+                    if o[c] == t[c] {
+                        row.push(o[c].clone())
+                    } else if o[c] == b[c] {
+                        row.push(t[c].clone())
+                    } else if t[c] == b[c] {
+                        row.push(o[c].clone())
+                    } else {
+                        let side: Side = ctx.choose(table.clone(), .Cell, .Some(key.clone()), .Some(c), .Some(b[c].clone()), .Some(o[c].clone()), .Some(t[c].clone()))
+                        if side is .Theirs { row.push(t[c].clone()) } else { row.push(o[c].clone()) }
+                    }
+                }
+                out.push(row)
+            }
+        }
+    }
+    out
+}
+
+fn merge_one_table(
+    mut ctx: MergeCtx,
+    name: str,
+    base: Option<Table>,
+    ours: Option<Table>,
+    theirs: Option<Table>,
+) -> Option<Table> {
+    match (base, ours, theirs) {
+        (.None, .None, .None) => .None,
+        (.None, .Some(o), .None) => .Some(o.clone()),
+        (.None, .None, .Some(t)) => .Some(t.clone()),
+        (.None, .Some(o), .Some(t)) => {
+            if o == t {
+                .Some(o.clone())
+            } else if !schema_eq(o, t) {
+                let side: Side = ctx.choose(name.clone(), .TableSchema, .None, .None, .None, .None, .None)
+                if side is .Theirs { .Some(t.clone()) } else { .Some(o.clone()) }
+            } else {
+                let rows: Vec<Vec<Value>> = merge_rows(mut ctx, name.clone(), [], o.rows.view_of(), t.rows.view_of(), o.columns.len(), o.pk)
+                .Some(Table { name: o.name.clone(), columns: o.columns.clone(), pk: o.pk, rows })
+            }
+        }
+        (.Some(b), .None, .None) => { let _ = b; .None }
+        (.Some(b), .None, .Some(t)) => {
+            if t == b {
+                .None
+            } else {
+                let side: Side = ctx.choose(name.clone(), .TableDelete, .None, .None, .None, .None, .None)
+                if side is .Ours { .None } else { .Some(t.clone()) }
+            }
+        }
+        (.Some(b), .Some(o), .None) => {
+            if o == b {
+                .None
+            } else {
+                let side: Side = ctx.choose(name.clone(), .TableDelete, .None, .None, .None, .None, .None)
+                if side is .Theirs { .None } else { .Some(o.clone()) }
+            }
+        }
+        (.Some(b), .Some(o), .Some(t)) => {
+            if !schema_eq(o, b) || !schema_eq(t, b) || !schema_eq(o, t) {
+                if schema_eq(o, b) {
+                    .Some(t.clone())
+                } else if schema_eq(t, b) {
+                    .Some(o.clone())
+                } else if schema_eq(o, t) {
+                    // Both sides made the same schema change. Rows still merge cell by cell.
+                    let rows: Vec<Vec<Value>> = merge_rows(mut ctx, name.clone(), b.rows.view_of(), o.rows.view_of(), t.rows.view_of(), o.columns.len(), o.pk)
+                    .Some(Table { name: o.name.clone(), columns: o.columns.clone(), pk: o.pk, rows })
+                } else {
+                    let side: Side = ctx.choose(name.clone(), .TableSchema, .None, .None, .None, .None, .None)
+                    if side is .Theirs { .Some(t.clone()) } else { .Some(o.clone()) }
+                }
+            } else {
+                let rows: Vec<Vec<Value>> = merge_rows(mut ctx, name.clone(), b.rows.view_of(), o.rows.view_of(), t.rows.view_of(), o.columns.len(), o.pk)
+                .Some(Table { name: o.name.clone(), columns: o.columns.clone(), pk: o.pk, rows })
+            }
+        }
+    }
+}
+
+/// Three-way merge of full table sets. `choices[i]` resolves the conflict with
+/// ordinal `i`; missing or `.Unresolved` entries leave that conflict reported.
+/// A returned table set is final only when `conflicts` is empty.
+pub fn merge_tables(base: [Table], ours: [Table], theirs: [Table], choices: [Side]) -> MergeResult {
+    let ctx: MergeCtx = MergeCtx { choices, next: 0u64, conflicts: Vec.new<Conflict>() }
+    let names: Vec<str> = union_table_names(base, ours, theirs)
+    let tables: Vec<Table> = Vec.new<Table>()
+    for name in names {
+        match merge_one_table(mut ctx, name, table_at(base, name), table_at(ours, name), table_at(theirs, name)) {
+            .Some(t) => tables.push(t),
+            .None => (),
+        }
+    }
+    MergeResult { tables, conflicts: ctx.conflicts }
+}
