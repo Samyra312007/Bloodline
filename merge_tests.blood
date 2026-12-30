@@ -1,0 +1,375 @@
+namespace bl
+
+fn mt_cols() -> Vec<Column> {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "name", ty: .Text })
+    cols.push(Column { name: "val", ty: .Int })
+    cols
+}
+
+fn mt_row(id: i64, name: str, val: i64) -> Vec<Value> {
+    let r: Vec<Value> = Vec.new<Value>()
+    r.push(.Int(id))
+    r.push(.Text(name.clone()))
+    r.push(.Int(val))
+    r
+}
+
+fn mt_table(rows: Vec<Vec<Value>>) -> Table fails { Error } {
+    let t: Table = Table.new("t", mt_cols(), 0u64)?
+    for r in rows { t.put(r)? }
+    t
+}
+
+fn mt_one() -> Table fails { Error } {
+    let t: Table = mt_table([mt_row(1i64, "a", 10i64), mt_row(2i64, "b", 20i64)])?
+    t
+}
+
+fn mt_no_sides() -> Vec<Side> { Vec.new<Side>() }
+
+fn mt_side(s: Side) -> Vec<Side> {
+    let v: Vec<Side> = Vec.new<Side>()
+    v.push(s)
+    v
+}
+
+fn mt_sides(a: Side, b: Side) -> Vec<Side> {
+    let v: Vec<Side> = Vec.new<Side>()
+    v.push(a)
+    v.push(b)
+    v
+}
+
+fn mt_get(tables: [Table], name: str) -> Option<Table> {
+    for t in tables { if t.name == name { return .Some(t.clone()) } }
+    .None
+}
+
+fn mt_unwrap(o: Option<Table>) -> Table fails { Error } {
+    match o {
+        .Some(t) => t.clone(),
+        .None => fail Error.Corrupt,
+    }
+}
+
+fn mt_has_conflict(conflicts: [Conflict], kind: ConflictKind, key: Option<Value>, column: Option<u64>) -> bool {
+    for c in conflicts {
+        if c.kind == kind {
+            let key_ok: bool = match (c.key, key) {
+                (.None, .None) => true,
+                (.Some(a), .Some(b)) => a == b,
+                _ => false,
+            }
+            let col_ok: bool = match (c.column, column) {
+                (.None, .None) => true,
+                (.Some(a), .Some(b)) => a == b,
+                _ => false,
+            }
+            if key_ok && col_ok { return true }
+        }
+    }
+    false
+}
+
+test "merge: diff of a version with itself is empty and diff reports cells" {
+    let a: Table = mt_one()?
+    let empty: Diff = diff_tables([a.clone()], [a.clone()])
+    assert empty.tables.len() == 0u64
+    let cols: Vec<Column> = mt_cols()
+    let b: Table = Table.new("t", cols, 0u64)?
+    b.put(mt_row(1i64, "A", 10i64))?
+    b.put(mt_row(3i64, "c", 30i64))?
+    let d: Diff = diff_tables([a], [b])
+    assert d.tables.len() == 1u64
+    assert d.tables[0u64].change is .Changed
+    assert !d.tables[0u64].schema_changed
+    assert d.tables[0u64].rows.len() == 3u64
+    assert d.tables[0u64].rows[0u64].cells.len() == 1u64
+    assert d.tables[0u64].rows[0u64].cells[0u64].column == 1u64
+    assert d.tables[0u64].rows[1u64].cells[0u64].after is .None
+    assert d.tables[0u64].rows[2u64].cells[0u64].before is .None
+}
+
+test "merge: changes to different cells of the same row merge cleanly" {
+    let base: Table = mt_one()?
+    let ours_t: Table = mt_table([mt_row(1i64, "ours", 10i64), mt_row(2i64, "b", 20i64)])?
+    let theirs_t: Table = mt_table([mt_row(1i64, "a", 99i64), mt_row(2i64, "b", 20i64)])?
+    let none: Vec<Side> = mt_no_sides()
+    let r: MergeResult = merge_tables([base], [ours_t], [theirs_t], none.view_of())
+    assert r.conflicts.len() == 0u64
+    let t: Table = mt_unwrap(mt_get(r.tables, "t"))?
+    assert t.rows.len() == 2u64
+    assert t.rows[0u64][1u64] == .Text("ours")
+    assert t.rows[0u64][2u64] == .Int(99i64)
+    // The merge is symmetric when it is clean.
+    let base2: Table = mt_one()?
+    let ours2: Table = mt_table([mt_row(1i64, "ours", 10i64), mt_row(2i64, "b", 20i64)])?
+    let theirs2: Table = mt_table([mt_row(1i64, "a", 99i64), mt_row(2i64, "b", 20i64)])?
+    let r2: MergeResult = merge_tables([base2], [theirs2], [ours2], none.view_of())
+    assert r2.conflicts.len() == 0u64
+    let t2: Table = mt_unwrap(mt_get(r2.tables, "t"))?
+    assert t2 == t
+}
+
+test "merge: same cell conflict is reported and never silently overwritten" {
+    let base: Table = mt_one()?
+    let ours_t: Table = mt_table([mt_row(1i64, "ours", 10i64), mt_row(2i64, "b", 20i64)])?
+    let theirs_t: Table = mt_table([mt_row(1i64, "theirs", 10i64), mt_row(2i64, "b", 20i64)])?
+    let none: Vec<Side> = mt_no_sides()
+    let r: MergeResult = merge_tables([base.clone()], [ours_t.clone()], [theirs_t.clone()], none.view_of())
+    assert r.conflicts.len() == 1u64
+    let c: Conflict = r.conflicts[0u64].clone()
+    assert c.ordinal == 0u64
+    assert c.kind is .Cell
+    assert c.table == "t"
+    assert c.key is .Some(.Int(1i64))
+    assert c.column is .Some(1u64)
+    assert c.base is .Some(.Text("a"))
+    assert c.ours is .Some(.Text("ours"))
+    assert c.theirs is .Some(.Text("theirs"))
+    // Ours
+    let pick_o: Vec<Side> = mt_side(.Ours)
+    let ro: MergeResult = merge_tables([base.clone()], [ours_t.clone()], [theirs_t.clone()], pick_o.view_of())
+    assert ro.conflicts.len() == 0u64
+    assert mt_unwrap(mt_get(ro.tables, "t"))?.rows[0u64][1u64] == .Text("ours")
+    // Theirs
+    let pick_t: Vec<Side> = mt_side(.Theirs)
+    let rt: MergeResult = merge_tables([base], [ours_t], [theirs_t], pick_t.view_of())
+    assert rt.conflicts.len() == 0u64
+    assert mt_unwrap(mt_get(rt.tables, "t"))?.rows[0u64][1u64] == .Text("theirs")
+}
+
+test "merge: delete against change is a conflict in both directions" {
+    let base: Table = mt_one()?
+    let deleted: Table = mt_table([mt_row(2i64, "b", 20i64)])?
+    let changed: Table = mt_table([mt_row(1i64, "changed", 10i64), mt_row(2i64, "b", 20i64)])?
+    let none: Vec<Side> = mt_no_sides()
+    // ours deletes, theirs changes
+    let r1: MergeResult = merge_tables([base.clone()], [deleted.clone()], [changed.clone()], none.view_of())
+    assert r1.conflicts.len() == 1u64
+    assert r1.conflicts[0u64].kind is .RowDelete
+    assert mt_has_conflict(r1.conflicts.view_of(), .RowDelete, .Some(.Int(1i64)), .None)
+    let pick_o: Vec<Side> = mt_side(.Ours)
+    let r1o: MergeResult = merge_tables([base.clone()], [deleted.clone()], [changed.clone()], pick_o.view_of())
+    assert r1o.conflicts.len() == 0u64
+    let t1o: Table = mt_unwrap(mt_get(r1o.tables, "t"))?
+    assert t1o.rows.len() == 1u64 && t1o.rows[0u64][0u64] == .Int(2i64)
+    let pick_t: Vec<Side> = mt_side(.Theirs)
+    let r1t: MergeResult = merge_tables([base.clone()], [deleted.clone()], [changed.clone()], pick_t.view_of())
+    let t1t: Table = mt_unwrap(mt_get(r1t.tables, "t"))?
+    assert t1t.rows.len() == 2u64 && t1t.rows[0u64][1u64] == .Text("changed")
+    // ours changes, theirs deletes
+    let r2: MergeResult = merge_tables([base.clone()], [changed.clone()], [deleted.clone()], none.view_of())
+    assert r2.conflicts.len() == 1u64
+    assert r2.conflicts[0u64].kind is .RowDelete
+    let r2o: MergeResult = merge_tables([base.clone()], [changed.clone()], [deleted.clone()], pick_o.view_of())
+    let t2o: Table = mt_unwrap(mt_get(r2o.tables, "t"))?
+    assert t2o.rows.len() == 2u64 && t2o.rows[0u64][1u64] == .Text("changed")
+    let r2t: MergeResult = merge_tables([base], [changed], [deleted], pick_t.view_of())
+    let t2t: Table = mt_unwrap(mt_get(r2t.tables, "t"))?
+    assert t2t.rows.len() == 1u64 && t2t.rows[0u64][0u64] == .Int(2i64)
+}
+
+test "merge: table delete against change conflicts; untouched tables add and delete cleanly" {
+    let base: Table = mt_one()?
+    let changed: Table = mt_table([mt_row(1i64, "changed", 10i64), mt_row(2i64, "b", 20i64)])?
+    let none: Vec<Side> = mt_no_sides()
+    let r: MergeResult = merge_tables([base.clone()], [], [changed.clone()], none.view_of())
+    assert r.conflicts.len() == 1u64
+    assert r.conflicts[0u64].kind is .TableDelete
+    assert r.tables.len() == 1u64
+    let pick_o: Vec<Side> = mt_side(.Ours)
+    let ro: MergeResult = merge_tables([base.clone()], [], [changed.clone()], pick_o.view_of())
+    assert ro.conflicts.len() == 0u64 && ro.tables.len() == 0u64
+    let pick_t: Vec<Side> = mt_side(.Theirs)
+    let rt: MergeResult = merge_tables([base.clone()], [], [changed.clone()], pick_t.view_of())
+    assert rt.conflicts.len() == 0u64 && rt.tables.len() == 1u64
+    // unchanged other side accepts a delete
+    let rdel: MergeResult = merge_tables([base.clone()], [], [base.clone()], none.view_of())
+    assert rdel.conflicts.len() == 0u64 && rdel.tables.len() == 0u64
+    // one side adds a table
+    let radd: MergeResult = merge_tables([base.clone()], [base], [changed], none.view_of())
+    assert radd.conflicts.len() == 0u64 && radd.tables.len() == 1u64
+}
+
+test "merge: schema conflict is reported and resolved per table" {
+    let base_t: Table = mt_one()?
+    let base: Table = base_t
+    let cols_o: Vec<Column> = Vec.new<Column>()
+    cols_o.push(Column { name: "id", ty: .Int })
+    cols_o.push(Column { name: "name", ty: .Text })
+    cols_o.push(Column { name: "extra_o", ty: .Int })
+    let ours_t: Table = Table.new("t", cols_o, 0u64)?
+    let ro1: Vec<Value> = Vec.new<Value>()
+    ro1.push(.Int(1i64)); ro1.push(.Text("a")); ro1.push(.Int(1i64))
+    ours_t.put(ro1)?
+    let cols_h: Vec<Column> = Vec.new<Column>()
+    cols_h.push(Column { name: "id", ty: .Int })
+    cols_h.push(Column { name: "name", ty: .Text })
+    cols_h.push(Column { name: "extra_h", ty: .Int })
+    let theirs_t: Table = Table.new("t", cols_h, 0u64)?
+    let rt1: Vec<Value> = Vec.new<Value>()
+    rt1.push(.Int(1i64)); rt1.push(.Text("a")); rt1.push(.Int(2i64))
+    theirs_t.put(rt1)?
+    let none: Vec<Side> = mt_no_sides()
+    let m: MergeResult = merge_tables([base.clone()], [ours_t.clone()], [theirs_t.clone()], none.view_of())
+    assert m.conflicts.len() == 1u64
+    assert m.conflicts[0u64].kind is .TableSchema
+    let pick_o: Vec<Side> = mt_side(.Ours)
+    let mo: MergeResult = merge_tables([base.clone()], [ours_t.clone()], [theirs_t.clone()], pick_o.view_of())
+    assert mo.conflicts.len() == 0u64
+    assert mt_unwrap(mt_get(mo.tables, "t"))?.columns[2u64].name == "extra_o"
+    let pick_t: Vec<Side> = mt_side(.Theirs)
+    let mt: MergeResult = merge_tables([base], [ours_t], [theirs_t], pick_t.view_of())
+    assert mt.conflicts.len() == 0u64
+    assert mt_unwrap(mt_get(mt.tables, "t"))?.columns[2u64].name == "extra_h"
+}
+
+test "merge: independent conflicts keep stable ordinals and resolve one at a time" {
+    let base: Table = mt_one()?
+    let ours_t: Table = mt_table([mt_row(1i64, "o", 11i64), mt_row(2i64, "b", 20i64)])?
+    let theirs_t: Table = mt_table([mt_row(1i64, "h", 22i64), mt_row(2i64, "b", 20i64)])?
+    let none: Vec<Side> = mt_no_sides()
+    let r: MergeResult = merge_tables([base.clone()], [ours_t.clone()], [theirs_t.clone()], none.view_of())
+    assert r.conflicts.len() == 2u64
+    assert r.conflicts[0u64].ordinal == 0u64 && r.conflicts[0u64].column is .Some(1u64)
+    assert r.conflicts[1u64].ordinal == 1u64 && r.conflicts[1u64].column is .Some(2u64)
+    let one: Vec<Side> = mt_side(.Theirs)
+    let r1: MergeResult = merge_tables([base.clone()], [ours_t.clone()], [theirs_t.clone()], one.view_of())
+    assert r1.conflicts.len() == 1u64
+    assert r1.conflicts[0u64].ordinal == 1u64
+    assert r1.conflicts[0u64].column is .Some(2u64)
+    let both: Vec<Side> = mt_sides(.Theirs, .Ours)
+    let rb: MergeResult = merge_tables([base], [ours_t], [theirs_t], both.view_of())
+    assert rb.conflicts.len() == 0u64
+    let t: Table = mt_unwrap(mt_get(rb.tables, "t"))?
+    assert t.rows[0u64][1u64] == .Text("h") && t.rows[0u64][2u64] == .Int(11i64)
+}
+
+// ---- property tests -------------------------------------------------------
+
+fn mt_random_table(mut t: std.Tape, name: str) -> Table {
+    let rows: Vec<Vec<Value>> = Vec.new<Vec<Value>>()
+    for i in 0..7u64 {
+        if t.bool() {
+            let r: Vec<Value> = Vec.new<Value>()
+            r.push(.Int(i.to_i64()))
+            r.push(.Text(t.ascii(4u64)))
+            r.push(.Int(t.pick(50u64).to_i64()))
+            rows.push(r)
+        }
+    }
+    Table { name: name.clone(), columns: mt_cols(), pk: 0u64, rows }
+}
+
+fn mt_edit(mut t: std.Tape, base: Table) -> Table {
+    let t2: Table = base.clone()
+    let edits: u64 = t.pick(4u64)
+    for _ in 0..edits {
+        let id: i64 = t.pick(8u64).to_i64()
+        let key: Value = .Int(id)
+        let exists: bool = t2.find(key.clone()) is .Some { .. }
+        if exists {
+            if t.bool() {
+                let r: Vec<Value> = t2.find(key) ?? Vec.new<Value>()
+                let c: u64 = 1u64 + t.pick(2u64)
+                if c == 1u64 { r[1u64] = .Text(t.ascii(4u64)) } else { r[2u64] = .Int(t.pick(50u64).to_i64()) }
+                t2.put(r.clone()) ?? ()
+            } else {
+                let _ = t2.remove(key)
+            }
+        } else {
+            let r: Vec<Value> = Vec.new<Value>()
+            r.push(.Int(id))
+            r.push(.Text(t.ascii(4u64)))
+            r.push(.Int(t.pick(50u64).to_i64()))
+            t2.put(r.clone()) ?? ()
+        }
+    }
+    t2
+}
+
+fn mt_merge_invariants(mut t: std.Tape) -> bool {
+    let base: Table = mt_random_table(mut t, "t")
+    let ours: Table = mt_edit(mut t, base.clone())
+    let theirs: Table = mt_edit(mut t, base.clone())
+    let none: Vec<Side> = Vec.new<Side>()
+    let r: MergeResult = merge_tables([base.clone()], [ours.clone()], [theirs.clone()], none.view_of())
+    let out: Table = match mt_get(r.tables, "t") { .Some(v) => v, .None => return false }
+    let seen: Vec<i64> = Vec.new<i64>()
+    let sources: Vec<Table> = Vec.new<Table>()
+    sources.push(base.clone())
+    sources.push(ours.clone())
+    sources.push(theirs.clone())
+    sources.push(out.clone())
+    for s in sources {
+        for row in s.rows {
+            let id: i64 = match row[0u64] { .Int(v) => v, _ => return false }
+            let found: u64 = 0u64
+            for x in seen { if x == id { found += 1u64 } }
+            if found == 0u64 { seen.push(id) }
+        }
+    }
+    for id in seen {
+        let key: Value = .Int(id)
+        let b: Option<Vec<Value>> = base.find(key.clone())
+        let o: Option<Vec<Value>> = ours.find(key.clone())
+        let h: Option<Vec<Value>> = theirs.find(key.clone())
+        let got: Option<Vec<Value>> = out.find(key.clone())
+        let conflicted: bool = mt_has_conflict(r.conflicts.view_of(), .Cell, .Some(key.clone()), .Some(1u64)) || mt_has_conflict(r.conflicts.view_of(), .Cell, .Some(key.clone()), .Some(2u64)) || mt_has_conflict(r.conflicts.view_of(), .RowDelete, .Some(key.clone()), .None)
+        match (b, o, h, got) {
+            (.None, .None, .None, .None) => ()
+            (.None, .Some(orr), .None, .Some(g)) => { if !(g == orr) { return false } }
+            (.None, .None, .Some(hrr), .Some(g)) => { if !(g == hrr) { return false } }
+            (.None, .Some(orr), .Some(hrr), .Some(g)) => {
+                if orr == hrr {
+                    if !(g == orr) { return false }
+                } else if !conflicted { return false }
+            }
+            (.Some(brow), .None, .None, .None) => { let _ = brow }
+            (.Some(brow), .None, .Some(hrr), got_row) => {
+                if hrr == brow {
+                    if got_row is .Some { .. } { return false }
+                } else if !conflicted { return false }
+            }
+            (.Some(brow), .Some(orr), .None, got_row) => {
+                if orr == brow {
+                    if got_row is .Some { .. } { return false }
+                } else if !conflicted { return false }
+            }
+            (.Some(brow), .Some(orr), .Some(hrr), .Some(g)) => {
+                for c in 0..3u64 {
+                    if orr[c] == hrr[c] {
+                        if !(g[c] == orr[c]) { return false }
+                    } else if orr[c] == brow[c] {
+                        if !(g[c] == hrr[c]) { return false }
+                    } else if hrr[c] == brow[c] {
+                        if !(g[c] == orr[c]) { return false }
+                    } else if !mt_has_conflict(r.conflicts.view_of(), .Cell, .Some(key.clone()), .Some(c)) {
+                        return false
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    let r2: MergeResult = merge_tables([base], [theirs], [ours], none.view_of())
+    if r2.conflicts.len() != r.conflicts.len() { return false }
+    let i: u64 = 0u64
+    while i < r.conflicts.len() {
+        let a: Conflict = r.conflicts[i].clone()
+        let c: Conflict = r2.conflicts[i].clone()
+        if a.kind != c.kind || a.table != c.table || a.column != c.column || a.key != c.key { return false }
+        if a.ours != c.theirs || a.theirs != c.ours { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "merge: random edits lose nothing, report every collision, and conflict symmetrically" {
+    verify.property(seed: 0x3a3a3au64, trials: 80u64) { mut t =>
+        mt_merge_invariants(mut t)
+    }
+}

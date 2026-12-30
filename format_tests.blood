@@ -1,0 +1,146 @@
+namespace bl
+
+fn ft_random_table(mut t: std.Tape) -> Table {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "name", ty: .Text })
+    cols.push(Column { name: "score", ty: .Int })
+    cols.push(Column { name: "tag", ty: .Bytes })
+    let n: u64 = t.pick(30u64)
+    let rows: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(n)
+    for i in 0..n {
+        let row: Vec<Value> = Vec.with_capacity<Value>(4u64)
+        row.push(.Int(i.to_i64()))
+        row.push(.Text(t.ascii(6u64)))
+        row.push(.Int(t.pick(2001u64).to_i64() - 1000i64))
+        row.push(.Bytes(t.bytes(5u64)))
+        rows.push(row)
+    }
+    Table { name: "items", columns: cols, pk: 0u64, rows }
+}
+
+fn ft_roundtrip_ok(mut t: std.Tape) -> bool {
+    let tbl: Table = ft_random_table(mut t)
+    let enc: EncodedTable = match (try encode_table(tbl.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let root_bytes: Vec<u8> = enc.objects[enc.objects.len() - 1u64].bytes.clone()
+    let root: TableRoot = match (try decode_table_root(root_bytes.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let chunks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(root.chunks.len())
+    for i in 0..root.chunks.len() { chunks.push(enc.objects[i].bytes.clone()) }
+    let back: Table = match (try decode_table(root_bytes, chunks)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if !(back == tbl) { return false }
+    let enc2: EncodedTable = match (try encode_table(back)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if enc.root != enc2.root || enc.objects.len() != enc2.objects.len() { return false }
+    for i in 0..enc.objects.len() {
+        if enc.objects[i].hash != enc2.objects[i].hash { return false }
+        if !std.bytes.eq(enc.objects[i].bytes.view_of(), enc2.objects[i].bytes.view_of()) { return false }
+    }
+    true
+}
+
+test "format: random tables round-trip, re-encode identically, and keep hashes stable" {
+    verify.property(seed: 0xb100d5u64, trials: 80u64) { mut t =>
+        ft_roundtrip_ok(mut t)
+    }
+}
+
+fn ft_big_table(rows: u64) -> Table fails { Error } {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "v", ty: .Int })
+    let t: Table = Table.new("big", cols, 0u64)?
+    for i in 0..rows {
+        let row: Vec<Value> = Vec.new<Value>()
+        row.push(.Int(i.to_i64()))
+        row.push(.Int((i * 10u64).to_i64()))
+        t.put(row)?
+    }
+    t
+}
+
+test "format: a one-row change rewrites only its chunk and the table root" {
+    let a: Table = ft_big_table(200u64)?
+    let ea: EncodedTable = encode_table(a.clone())?
+    let ra: TableRoot = decode_table_root(ea.objects[ea.objects.len() - 1u64].bytes.view_of())?
+    assert ra.chunks.len() == 4u64
+    let b: Table = a.clone()
+    let row: Vec<Value> = Vec.new<Value>()
+    row.push(.Int(65i64))
+    row.push(.Int(999_999i64))
+    b.put(row)?
+    let eb: EncodedTable = encode_table(b)?
+    let rb: TableRoot = decode_table_root(eb.objects[eb.objects.len() - 1u64].bytes.view_of())?
+    assert rb.chunks.len() == 4u64
+    assert ea.root != eb.root
+    let same: u64 = 0u64
+    for i in 0..4u64 {
+        if ra.chunks[i] == rb.chunks[i] { same += 1u64 }
+    }
+    assert same == 3u64
+}
+
+test "format: corruption and unknown versions are rejected" {
+    let a: Table = ft_big_table(5u64)?
+    let ea: EncodedTable = encode_table(a.clone())?
+    let chunk: Vec<u8> = ea.objects[0u64].bytes.clone()
+    let bad: Vec<u8> = chunk.clone()
+    bad[20u64] = bad[20u64] ^ 1u8
+    let root_bytes: Vec<u8> = ea.objects[ea.objects.len() - 1u64].bytes.clone()
+    assert (try decode_table(root_bytes.clone(), [bad])) is .Err { .. }
+    let vbad: Vec<u8> = root_bytes.clone()
+    vbad[4u64] = 99u8
+    assert (try decode_table_root(vbad)) is .Err { .. }
+    let c1: Vec<u8> = encode_commit(Commit { root: ea.root, parents: [], author: "a", time_ns: 5i64, message: "m" })
+    let c2: Vec<u8> = encode_commit(Commit { root: ea.root, parents: [], author: "a", time_ns: 5i64, message: "m" })
+    assert std.bytes.eq(c1.view_of(), c2.view_of())
+    let cbad: Vec<u8> = c1.clone()
+    cbad[4u64] = 99u8
+    assert (try decode_commit(cbad)) is .Err { .. }
+    assert (try decode_commit(c1[0u64..4u64])) is .Err { .. }
+}
+
+fn ft_two(a: Value, b: Value) -> Vec<Value> {
+    let r: Vec<Value> = Vec.new<Value>()
+    r.push(a.clone())
+    r.push(b.clone())
+    r
+}
+
+test "format: table API sorts by key, rejects duplicate keys, and rejects a changed schema" {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "name", ty: .Text })
+    let t: Table = Table.new("t", cols, 0u64)?
+    let r3: Vec<Value> = ft_two(.Int(3i64), .Text("c"))
+    let r1: Vec<Value> = ft_two(.Int(1i64), .Text("a"))
+    let r2: Vec<Value> = ft_two(.Int(2i64), .Text("b"))
+    t.put(r3)?
+    t.put(r1)?
+    t.put(r2)?
+    assert t.rows.len() == 3u64
+    assert value_cmp(t.rows[0u64][0u64], .Int(1i64)) is .Equal
+    assert value_cmp(t.rows[2u64][0u64], .Int(3i64)) is .Equal
+    let r2b: Vec<Value> = ft_two(.Int(2i64), .Text("bb"))
+    t.put(r2b)?
+    assert t.rows.len() == 3u64
+    let got: Vec<Value> = t.find(.Int(2i64)) ?? Vec.new<Value>()
+    assert got.len() == 2u64 && got[1u64] == .Text("bb")
+    let wrong: Vec<Value> = ft_two(.Text("x"), .Int(1i64))
+    assert (try t.put(wrong)) is .Err { .. }
+    assert t.remove(.Int(1i64))
+    assert t.rows.len() == 2u64
+    assert !t.remove(.Int(1i64))
+    assert t.rows.len() == 2u64
+}
+
