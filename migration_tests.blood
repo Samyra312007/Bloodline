@@ -1,0 +1,394 @@
+namespace bl
+
+fn mg_cols() -> Vec<Column> {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "name", ty: .Text })
+    cols.push(Column { name: "n", ty: .Int })
+    cols
+}
+
+fn mg_row(id: i64, name: str, n: i64) -> Vec<Value> {
+    let r: Vec<Value> = Vec.new<Value>()
+    r.push(.Int(id))
+    r.push(.Text(name.clone()))
+    r.push(.Int(n))
+    r
+}
+
+fn mg_table(name: str, cols: Vec<Column>, pk: u64, rows: Vec<Vec<Value>>) -> Table fails { Error } {
+    let t: Table = Table.new(name, cols, pk)?
+    for r in rows { t.put(r)? }
+    t
+}
+
+fn mg_users() -> Table fails { Error } {
+    let t: Table = mg_table("users", mg_cols(), 0u64, [mg_row(1i64, "a", 10i64), mg_row(2i64, "b", 20i64)])?
+    t
+}
+
+fn mg_set(base: Table, id: i64, name: str, n: i64) -> Table fails { Error } {
+    let c: Table = base.clone()
+    c.put(mg_row(id, name, n))?
+    c
+}
+
+fn mg_row_age(id: i64, name: str, n: i64, age: i64) -> Vec<Value> {
+    let r: Vec<Value> = Vec.new<Value>()
+    r.push(.Int(id))
+    r.push(.Text(name.clone()))
+    r.push(.Int(n))
+    r.push(.Int(age))
+    r
+}
+
+fn mg_ops_add_age(default: i64) -> Vec<MigrationOp> {
+    let ops: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    ops.push(.Add { name: "age", ty: .Int, default: .Int(default) })
+    ops
+}
+
+fn mg_invalid(res: std.Result<Table, Error>) -> bool {
+    match res {
+        .Err(e) => e is .Invalid,
+        .Ok(_) => false,
+    }
+}
+
+fn mg_find_table(tables: [Table], name: str) -> Option<Table> {
+    for t in tables { if t.name == name { return .Some(t.clone()) } }
+    .None
+}
+
+fn mg_need(tables: [Table], name: str) -> Table fails { Error } {
+    mg_find_table(tables, name) ?? fail Error.Corrupt
+}
+
+// ---- pure migration rules -------------------------------------------------
+
+test "migration: add, rename and drop rewrite rows under a new schema" {
+    let base: Table = mg_users()?
+    let tag_default: Vec<u8> = Vec.new<u8>()
+    tag_default.push(10u8)
+    tag_default.push(11u8)
+    let ops: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    ops.push(.Add { name: "tag", ty: .Bytes, default: .Bytes(tag_default) })
+    ops.push(.Add { name: "level", ty: .Int, default: .Int(7i64) })
+    ops.push(.Rename { from: "name", to: "label" })
+    ops.push(.Drop { name: "n" })
+    let got: Table = apply_migration(base.clone(), ops.view_of())?
+    assert got.name == "users" && got.pk == 0u64
+    assert got.columns.len() == 4u64
+    assert got.columns[0u64].name == "id" && got.columns[1u64].name == "label"
+    assert got.columns[2u64].name == "tag" && got.columns[3u64].name == "level"
+    assert got.columns[2u64].ty is .Bytes && got.columns[3u64].ty is .Int
+    assert got.rows.len() == 2u64
+    let r0: Vec<Value> = got.rows[0u64].clone()
+    assert r0.len() == 4u64 && r0[1u64] == .Text("a")
+    assert r0[3u64] == .Int(7i64)
+    let tag: Vec<u8> = match r0[2u64] { .Bytes(b) => b.clone(), _ => Vec.new<u8>() }
+    assert tag.len() == 2u64 && tag[0u64] == 10u8 && tag[1u64] == 11u8
+    let r1: Vec<Value> = got.rows[1u64].clone()
+    assert r1[1u64] == .Text("b") && r1[3u64] == .Int(7i64)
+    // The input table was not changed.
+    assert base.columns.len() == 3u64 && base.rows[0u64][2u64] == .Int(10i64)
+    // Adding with an omitted default uses the type default.
+    let ops2: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    ops2.push(.Add { name: "extra", ty: .Text, default: default_value(.Text) })
+    let got2: Table = apply_migration(base.clone(), ops2.view_of())?
+    assert got2.rows[0u64][3u64] == .Text("")
+    assert got2.rows[1u64][3u64] == .Text("")
+}
+
+test "migration: dropping a column before the primary key keeps the key correct" {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "tenant", ty: .Text })
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "val", ty: .Int })
+    let rows: Vec<Vec<Value>> = Vec.new<Vec<Value>>()
+    let a: Vec<Value> = Vec.new<Value>()
+    a.push(.Text("t1")); a.push(.Int(2i64)); a.push(.Int(20i64))
+    let b: Vec<Value> = Vec.new<Value>()
+    b.push(.Text("t1")); b.push(.Int(1i64)); b.push(.Int(10i64))
+    rows.push(a); rows.push(b)
+    let t: Table = mg_table("items", cols, 1u64, rows)?
+    assert t.rows[0u64][1u64] == .Int(1i64) && t.rows[1u64][1u64] == .Int(2i64)
+    let ops: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    ops.push(.Drop { name: "tenant" })
+    let got: Table = apply_migration(t, ops.view_of())?
+    assert got.pk == 0u64
+    assert got.columns.len() == 2u64
+    assert got.columns[0u64].name == "id" && got.columns[1u64].name == "val"
+    assert got.rows[0u64][0u64] == .Int(1i64) && got.rows[0u64][1u64] == .Int(10i64)
+    assert got.rows[1u64][0u64] == .Int(2i64) && got.rows[1u64][1u64] == .Int(20i64)
+    // Renaming the primary-key column keeps the key and order.
+    let ops2: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    ops2.push(.Rename { from: "id", to: "key" })
+    let got2: Table = apply_migration(got, ops2.view_of())?
+    assert got2.pk == 0u64 && got2.columns[0u64].name == "key"
+    assert got2.rows[1u64][0u64] == .Int(2i64)
+}
+
+test "migration: invalid plans are rejected before any rows change" {
+    let base: Table = mg_users()?
+    let dup: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    dup.push(.Add { name: "name", ty: .Text, default: .Text("x") })
+    assert mg_invalid(try apply_migration(base.clone(), dup.view_of()))
+    let bad_name: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    bad_name.push(.Add { name: "bad-name", ty: .Int, default: .Int(0i64) })
+    assert mg_invalid(try apply_migration(base.clone(), bad_name.view_of()))
+    let bad_type: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    bad_type.push(.Add { name: "age", ty: .Int, default: .Text("x") })
+    assert mg_invalid(try apply_migration(base.clone(), bad_type.view_of()))
+    let drop_pk: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    drop_pk.push(.Drop { name: "id" })
+    assert mg_invalid(try apply_migration(base.clone(), drop_pk.view_of()))
+    let drop_missing: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    drop_missing.push(.Drop { name: "missing" })
+    assert mg_invalid(try apply_migration(base.clone(), drop_missing.view_of()))
+    let ren_missing: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    ren_missing.push(.Rename { from: "missing", to: "x" })
+    assert mg_invalid(try apply_migration(base.clone(), ren_missing.view_of()))
+    let ren_existing: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    ren_existing.push(.Rename { from: "name", to: "n" })
+    assert mg_invalid(try apply_migration(base.clone(), ren_existing.view_of()))
+    let ren_same: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    ren_same.push(.Rename { from: "name", to: "name" })
+    assert mg_invalid(try apply_migration(base.clone(), ren_same.view_of()))
+    // A failure after a valid op still leaves the input table unchanged.
+    let mixed: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    mixed.push(.Add { name: "age", ty: .Int, default: .Int(1i64) })
+    mixed.push(.Drop { name: "id" })
+    assert mg_invalid(try apply_migration(base.clone(), mixed.view_of()))
+    assert base.columns.len() == 3u64 && base.rows.len() == 2u64
+}
+
+// ---- merge rules across schema changes ------------------------------------
+
+test "migration: merge keeps a schema change only when the other side is unchanged" {
+    let base: Table = mg_users()?
+    let migrated: Table = apply_migration(base.clone(), mg_ops_add_age(5i64).view_of())?
+    let edited: Table = mg_set(base.clone(), 1i64, "a2", 11i64)?
+    let none: Vec<Side> = Vec.new<Side>()
+    // Ours unchanged, theirs migrated: clean, take theirs.
+    let r1: MergeResult = merge_tables([base.clone()], [base.clone()], [migrated.clone()], none.view_of())
+    assert r1.conflicts.len() == 0u64
+    let t1: Table = mg_need(r1.tables, "users")?
+    assert t1 == migrated
+    // Theirs unchanged, ours migrated: clean, take ours.
+    let r2: MergeResult = merge_tables([base.clone()], [migrated.clone()], [base.clone()], none.view_of())
+    assert r2.conflicts.len() == 0u64
+    assert mg_need(r2.tables, "users")? == migrated
+    // Both sides made the same migrated table: clean.
+    let r3: MergeResult = merge_tables([base.clone()], [migrated.clone()], [migrated.clone()], none.view_of())
+    assert r3.conflicts.len() == 0u64
+    assert mg_need(r3.tables, "users")? == migrated
+    // Both sides reached the same new schema with different rows: conflict.
+    let migrated2: Table = migrated.clone()
+    migrated2.put(mg_row_age(2i64, "b2", 22i64, 6i64))?
+    let r4: MergeResult = merge_tables([base.clone()], [migrated.clone()], [migrated2.clone()], none.view_of())
+    assert r4.conflicts.len() == 1u64 && r4.conflicts[0u64].kind is .TableSchema
+}
+
+test "migration: conflicting schema and row changes are never merged silently" {
+    let base: Table = mg_users()?
+    let migrated: Table = apply_migration(base.clone(), mg_ops_add_age(5i64).view_of())?
+    let edited: Table = mg_set(base.clone(), 1i64, "a2", 11i64)?
+    let none: Vec<Side> = Vec.new<Side>()
+    let r: MergeResult = merge_tables([base.clone()], [edited.clone()], [migrated.clone()], none.view_of())
+    assert r.conflicts.len() == 1u64
+    assert r.conflicts[0u64].kind is .TableSchema && r.conflicts[0u64].table == "users"
+    // Pick ours: old schema with the row edit.
+    let pick_o: Vec<Side> = Vec.new<Side>()
+    pick_o.push(.Ours)
+    let ro: MergeResult = merge_tables([base.clone()], [edited.clone()], [migrated.clone()], pick_o.view_of())
+    assert ro.conflicts.len() == 0u64
+    assert mg_need(ro.tables, "users")? == edited
+    // Pick theirs: migrated schema with the added column.
+    let pick_t: Vec<Side> = Vec.new<Side>()
+    pick_t.push(.Theirs)
+    let rt: MergeResult = merge_tables([base.clone()], [edited.clone()], [migrated.clone()], pick_t.view_of())
+    assert rt.conflicts.len() == 0u64
+    assert mg_need(rt.tables, "users")? == migrated
+    // Reverse sides gives the same conflict, with the choices mirrored.
+    let rr: MergeResult = merge_tables([base], [migrated.clone()], [edited.clone()], none.view_of())
+    assert rr.conflicts.len() == 1u64 && rr.conflicts[0u64].kind is .TableSchema
+}
+
+// ---- repository integration ------------------------------------------------
+
+test "migration: repository keeps old snapshots readable and SQL works at every schema" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_mig")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    let base: Table = mg_users()?
+    let h0: [u8; 32] = [0u8; 32]
+    let h1: [u8; 32] = [0u8; 32]
+    let h2: [u8; 32] = [0u8; 32]
+    let h3: [u8; 32] = [0u8; 32]
+    let after_add: Table = apply_migration(base.clone(), mg_ops_add_age(5i64).view_of())?
+    let ops_rename: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    ops_rename.push(.Rename { from: "name", to: "label" })
+    let after_rename: Table = apply_migration(after_add.clone(), ops_rename.view_of())?
+    let ops_drop: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    ops_drop.push(.Drop { name: "n" })
+    let after_drop: Table = apply_migration(after_rename.clone(), ops_drop.view_of())?
+    {
+        let r: Repo = Repo.init(dir)?
+        defer r.close()?
+        h0 = r.commit_changes(.None, [base.clone()], [], "ada", 100i64, "base")?
+        h1 = r.migrate_table(.None, "users", mg_ops_add_age(5i64), "ada", 200i64, "add age")?
+        h2 = r.migrate_table(.None, "users", ops_rename.clone(), "ada", 300i64, "rename name")?
+        h3 = r.migrate_table(.None, "users", ops_drop.clone(), "ada", 400i64, "drop n")?
+        let c1: Commit = r.read_commit(h1)?
+        let c2: Commit = r.read_commit(h2)?
+        let c3: Commit = r.read_commit(h3)?
+        assert c1.parents.len() == 1u64 && c1.parents[0u64] == h0 && c1.message == "add age"
+        assert c2.parents.len() == 1u64 && c2.parents[0u64] == h1
+        assert c3.parents.len() == 1u64 && c3.parents[0u64] == h2 && c3.author == "ada"
+        // Old snapshots keep their own schema and rows.
+        assert r.table_at(h0, "users")? == base
+        assert r.table_at(h1, "users")? == after_add
+        assert r.table_at(h2, "users")? == after_rename
+        assert r.table_at(h3, "users")? == after_drop
+        // SQL sees the schema of the selected snapshot only.
+        let q0: QueryTable = run_select([r.table_at(h0, "users")?], "SELECT id, name, n FROM users ORDER BY id")?
+        assert q0.columns.len() == 3u64 && q0.columns[1u64] == "name"
+        assert q0.to_tsv() == "id\tname\tn\n1\ta\t10\n2\tb\t20\n"
+        let q3: QueryTable = run_select([r.table_at(h3, "users")?], "SELECT id, label, age FROM users ORDER BY id")?
+        assert q3.columns[2u64] == "age"
+        assert q3.to_tsv() == "id\tlabel\tage\n1\ta\t5\n2\tb\t5\n"
+        assert (try run_select([r.table_at(h3, "users")?], "SELECT n FROM users")) is .Err { .. }
+        let rep: FsckReport = r.fsck()?
+        assert rep.commits == 4u64 && rep.tables == 4u64 && rep.orphans == 0u64 && rep.rows == 8u64
+    }
+    // Reopen and check the old snapshot still decodes.
+    let r2: Repo = Repo.open(dir)?
+    defer r2.close()?
+    assert r2.table_at(h0, "users")? == base
+    assert r2.table_at(h2, "users")? == after_rename
+    assert r2.table_at(h3, "users")? == after_drop
+    assert r2.fsck()?.objects > 0u64
+    }
+}
+
+test "migration: branch migration stays isolated and merges cleanly when main only changed another table" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_migmerge")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    let base: Table = mg_users()?
+    let migrated: Table = apply_migration(base.clone(), mg_ops_add_age(5i64).view_of())?
+    let other_cols: Vec<Column> = Vec.new<Column>()
+    other_cols.push(Column { name: "id", ty: .Int })
+    other_cols.push(Column { name: "note", ty: .Text })
+    let other_rows: Vec<Vec<Value>> = Vec.new<Vec<Value>>()
+    let orow: Vec<Value> = Vec.new<Value>()
+    orow.push(.Int(1i64)); orow.push(.Text("hello"))
+    other_rows.push(orow)
+    let other: Table = mg_table("notes", other_cols, 0u64, other_rows)?
+    let r: Repo = Repo.init(dir)?
+    defer r.close()?
+    let h0: [u8; 32] = r.commit_changes(.None, [base.clone()], [], "ada", 100i64, "base")?
+    let hf: [u8; 32] = r.create_branch("feature", .None)?
+    assert hf == h0
+    let hmig: [u8; 32] = r.migrate_table(.Some("feature"), "users", mg_ops_add_age(5i64), "bob", 200i64, "add age on feature")?
+    assert r.branch_ref("main")? is .Some { value: mh } && mh == h0
+    assert r.table_at(h0, "users")? == base
+    assert r.table_at(hmig, "users")? == migrated
+    // Main changes an unrelated table, so the branches diverge.
+    let hm: [u8; 32] = r.commit_changes(.Some("main"), [other.clone()], [], "ada", 300i64, "add notes")?
+    let out: MergeOutcome = r.finalize_merge("main", "feature", Vec.new<Side>(), "ada", 400i64, "merge feature")?
+    assert out.status is .Merged && out.conflicts.len() == 0u64
+    let mc: Commit = r.read_commit(out.commit)?
+    assert mc.parents.len() == 2u64 && mc.parents[0u64] == hm && mc.parents[1u64] == hmig
+    let tables: Vec<Table> = r.load_tables_at(out.commit)?
+    assert tables.len() == 2u64
+    assert mg_need(tables.view_of(), "users")? == migrated
+    assert mg_need(tables.view_of(), "notes")? == other
+    assert r.table_at(h0, "users")? == base
+    assert r.fsck()?.orphans == 0u64
+    }
+}
+
+test "migration: repository rejects invalid migrations and keeps the branch unchanged" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_migbad")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    let base: Table = mg_users()?
+    let r: Repo = Repo.init(dir)?
+    defer r.close()?
+    let h0: [u8; 32] = r.commit_changes(.None, [base.clone()], [], "ada", 100i64, "base")?
+    let drop_pk: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    drop_pk.push(.Drop { name: "id" })
+    assert rt_mig_invalid(try r.migrate_table(.None, "users", drop_pk, "ada", 200i64, "bad"))
+    let dup: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    dup.push(.Add { name: "name", ty: .Text, default: .Text("x") })
+    assert rt_mig_invalid(try r.migrate_table(.None, "users", dup, "ada", 200i64, "bad"))
+    let bad_default: Vec<MigrationOp> = Vec.new<MigrationOp>()
+    bad_default.push(.Add { name: "age", ty: .Int, default: .Text("x") })
+    assert rt_mig_invalid(try r.migrate_table(.None, "users", bad_default, "ada", 200i64, "bad"))
+    let age: Vec<MigrationOp> = mg_ops_add_age(1i64)
+    assert rt_mig_invalid(try r.migrate_table(.None, "missing", age.clone(), "ada", 200i64, "bad"))
+    assert rt_mig_invalid(try r.migrate_table(.None, "users", Vec.new<MigrationOp>(), "ada", 200i64, "bad"))
+    assert rt_mig_invalid(try r.migrate_table(.None, "users", mg_ops_add_age(1i64), "", 200i64, "bad"))
+    assert r.branch_ref("main")? is .Some { value: mh } && mh == h0
+    assert r.log("HEAD", 0u64)?.len() == 1u64
+    // Normal commit still refuses an undeclared schema replacement.
+    let migrated: Table = apply_migration(base.clone(), mg_ops_add_age(5i64).view_of())?
+    assert rt_mig_invalid(try r.commit_changes(.None, [migrated.clone()], [], "ada", 200i64, "sneak schema"))
+    // Explicit migration succeeds and is the only new commit.
+    let h1: [u8; 32] = r.migrate_table(.None, "users", mg_ops_add_age(5i64), "ada", 300i64, "add age")?
+    assert r.branch_ref("main")? is .Some { value: mh2 } && mh2 == h1
+    assert r.read_commit(h1)?.parents[0u64] == h0
+    assert r.table_at(h1, "users")? == migrated
+    assert r.table_at(h0, "users")? == base
+    assert r.fsck()?.commits == 2u64
+    }
+}
+
+fn rt_mig_invalid(res: std.Result<[u8; 32], Error>) -> bool {
+    match res {
+        .Err(e) => e is .Invalid || e is .NotFound || e is .NoChanges,
+        .Ok(_) => false,
+    }
+}
+
+// ---- CLI migration file ----------------------------------------------------
+
+test "migration: CLI spec parses and applies add, rename and drop" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_migcli")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let spec_path: str = std.r#test.TempDir.join(td, "migration.json")?
+        let spec_text: str = "{\"table\":\"users\",\"ops\":[{\"op\":\"add\",\"name\":\"age\",\"type\":\"int\",\"default\":30},{\"op\":\"rename\",\"from\":\"name\",\"to\":\"label\"},{\"op\":\"drop\",\"name\":\"n\"}]}"
+        std.sys.Fs.write(spec_path.clone(), std.bytes.of_str(spec_text.clone()))?
+        let base: Table = mg_users()?
+        {
+            let r: Repo = Repo.init(dir.clone())?
+            defer r.close()?
+            let _h: [u8; 32] = r.commit_changes(.None, [base.clone()], [], "ada", 100i64, "base")?
+        }
+        let args: Vec<str> = Vec.new<str>()
+        args.push("--spec"); args.push(spec_path.clone())
+        args.push("-m"); args.push("add age")
+        args.push("--author"); args.push("ada")
+        args.push("--time"); args.push("200")
+        args.push("--db"); args.push(dir.clone())
+        let code: u8 = cmd_migrate(args.view_of())?
+        assert code == 0u8
+        let r2: Repo = Repo.open(dir.clone())?
+        defer r2.close()?
+        let t: Table = r2.table_at(r2.branch_ref("main")? ?? fail Error.NoCommit, "users")?
+        assert t.columns.len() == 3u64
+        assert t.columns[0u64].name == "id" && t.columns[1u64].name == "label" && t.columns[2u64].name == "age"
+        assert t.rows[0u64][1u64] == .Text("a") && t.rows[0u64][2u64] == .Int(30i64)
+        assert t.rows[1u64][1u64] == .Text("b") && t.rows[1u64][2u64] == .Int(30i64)
+        let log: Vec<CommitInfo> = r2.log("HEAD", 0u64)?
+        assert log.len() == 2u64 && log[0u64].commit.message == "add age"
+        assert r2.fsck()?.orphans == 0u64
+    }
+}
