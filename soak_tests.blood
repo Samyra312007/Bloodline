@@ -1,0 +1,93 @@
+namespace bl
+
+fn sk_cols() -> Vec<Column> {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "v", ty: .Int })
+    cols
+}
+
+fn sk_table(rows: u64) -> Table fails { Error } {
+    let t: Table = Table.new("data", sk_cols(), 0u64)?
+    for i in 0..rows {
+        let r: Vec<Value> = Vec.new<Value>()
+        r.push(.Int(i.to_i64()))
+        r.push(.Int(0i64))
+        t.put(r)?
+    }
+    t
+}
+
+fn sk_set(t: Table, id: i64, v: i64) -> Table fails { Error } {
+    let c: Table = t.clone()
+    let r: Vec<Value> = Vec.new<Value>()
+    r.push(.Int(id))
+    r.push(.Int(v))
+    c.put(r)?
+    c
+}
+
+fn sk_long_run(commits: u64) -> FsckReport needs { std.sys.Fs } fails { Error } {
+    let r: Repo = Repo.init("/bl_soak")?
+    defer r.close()?
+    let names: Vec<str> = Vec.new<str>()
+    names.push("main")
+    names.push("b1")
+    names.push("b2")
+    names.push("b3")
+    names.push("b4")
+    let initial: Table = sk_table(8u64)?
+    let h0: [u8; 32] = r.commit_changes(.None, [initial], [], "soak", 0i64, "initial")?
+    for bi in 1..names.len() {
+        let hb: [u8; 32] = r.create_branch(names[bi].clone(), .Some("main"))?
+        assert hb == h0
+    }
+    let rng: u64 = 0x9e3779b97f4a7c15u64
+    let merges: u64 = 0u64
+    let resolutions: u64 = 0u64
+    for i in 0..commits {
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let bi: u64 = (rng >> 33u64) % 5u64
+        let branch: str = names[bi].clone()
+        let head: [u8; 32] = r.branch_ref(branch.clone())? ?? fail Error.NoCommit
+        let cur: Table = r.table_at(head, "data")?
+        let row_id: i64 = ((rng >> 20u64) % 8u64).to_i64()
+        let next: Table = sk_set(cur, row_id, 1_000_000i64 + i.to_i64())?
+        let _h: [u8; 32] = r.commit_changes(.Some(branch.clone()), [next], [], "soak", 1i64 + i.to_i64(), "c${i}")?
+        if i > 0u64 && (i % 17u64) == 0u64 {
+            let sj: u64 = (bi + 1u64 + ((rng >> 40u64) % 4u64)) % 5u64
+            let source: str = names[sj].clone()
+            let none: Vec<Side> = Vec.new<Side>()
+            let preview: MergePreview = r.merge_preview(branch.clone(), source.clone(), none)?
+            let choices: Vec<Side> = Vec.with_capacity<Side>(preview.conflicts.len())
+            for _ in 0..preview.conflicts.len() { choices.push(.Theirs) }
+            if preview.conflicts.len() > 0u64 { resolutions += preview.conflicts.len() }
+            let out: MergeOutcome = r.finalize_merge(branch.clone(), source, choices, "soak", 100_000i64 + i.to_i64(), "m${i}")?
+            assert out.conflicts.len() == 0u64
+            merges += 1u64
+        }
+    }
+    assert merges >= 50u64
+    let rep: FsckReport = r.fsck()?
+    assert rep.commits >= commits + 1u64
+    assert rep.branches == 5u64
+    assert rep.pending == 0u64
+    assert rep.orphans == 0u64
+    assert rep.objects > 0u64
+    // Every branch tip must still resolve to a readable table.
+    for name in names {
+        let tip: [u8; 32] = r.branch_ref(name.clone())? ?? fail Error.NoCommit
+        let t: Table = r.table_at(tip, "data")?
+        assert t.rows.len() == 8u64
+    }
+    let _res: u64 = resolutions
+    rep
+}
+
+test "soak: 1,000 random commits across 5 branches with merges, then fsck" {
+    provide { std.sys.MemFs } {
+        let rep: FsckReport = sk_long_run(1000u64)?
+        assert rep.commits >= 1001u64
+        assert rep.rows >= 8u64
+    }
+}
