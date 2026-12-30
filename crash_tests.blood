@@ -1,0 +1,118 @@
+namespace bl
+
+fn cr_cols() -> Vec<Column> {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "v", ty: .Text })
+    cols
+}
+
+fn cr_tbl(name: str) -> Table fails { Error } {
+    let t: Table = Table.new(name, cr_cols(), 0u64)?
+    let r1: Vec<Value> = Vec.new<Value>()
+    r1.push(.Int(1i64)); r1.push(.Text("old"))
+    t.put(r1)?
+    t
+}
+
+fn cr_tbl_new() -> Table fails { Error } {
+    let t: Table = Table.new("t", cr_cols(), 0u64)?
+    let r1: Vec<Value> = Vec.new<Value>()
+    r1.push(.Int(1i64)); r1.push(.Text("new"))
+    t.put(r1)?
+    t
+}
+
+struct CrAttempt {
+    pub acked: Option<[u8; 32]>,
+}
+
+fn cr_setup(old_t: Table) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    let r: Repo = Repo.init("/crash")?
+    defer r.close()?
+    r.commit_changes(.None, [old_t.clone()], [], "a", 1i64, "v1")?
+}
+
+fn cr_attempt(cut: u64, new_t: Table) -> CrAttempt needs { std.sys.Fs, std.sim.Disk } fails { Error } {
+    let r: Repo = Repo.open("/crash")?
+    defer r.close()?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+    let acked: Option<[u8; 32]> = try {
+        let h: [u8; 32] = r.commit_changes(.None, [new_t.clone()], [], "a", 2i64, "v2")?
+        Option<[u8; 32]>.Some { value: h }
+    } catch { _ => Option<[u8; 32]>.None }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    CrAttempt { acked }
+}
+
+fn cr_validate(oh: [u8; 32], acked: Option<[u8; 32]>, old_t: Table, new_t: Table) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: Repo = Repo.open("/crash")?
+    defer r.close()?
+    let rep: FsckReport = r.fsck()?
+    if rep.commits == 0u64 { return false }
+    let head: Option<[u8; 32]> = r.head_commit()?
+    match (head, acked) {
+        (.Some(h), .Some(ah)) => {
+            // A commit that reported success must be visible in full.
+            if h != ah || h == oh { return false }
+            let c: Commit = r.read_commit(h)?
+            if c.parents.len() != 1u64 || c.parents[0u64] != oh { return false }
+            if !(r.table_at(h, "t")? == new_t) { return false }
+            r.log("HEAD", 0u64)?.len() == 2u64
+        }
+        (.Some(h), .None) => {
+            // A failed commit must leave the branch on the complete earlier commit.
+            if h != oh { return false }
+            if !(r.table_at(h, "t")? == old_t) { return false }
+            r.log("HEAD", 0u64)?.len() == 1u64
+        }
+        _ => false,
+    }
+}
+
+fn cr_crash_case(cut: u64) -> u64 needs { std.sim.Disk } {
+    let old_t: Table = match (try cr_tbl("t")) { .Ok(v) => v, .Err(_) => return 98u64 }
+    let new_t: Table = match (try cr_tbl_new()) { .Ok(v) => v, .Err(_) => return 99u64 }
+    provide { std.sys.SimFs } {
+        let oh: Option<[u8; 32]> = try {
+            Option<[u8; 32]>.Some { value: cr_setup(old_t.clone())? }
+        } catch { _ => Option<[u8; 32]>.None }
+        match oh {
+            .None => 8u64,
+            .Some(old_hash) => {
+                let att: Option<CrAttempt> = try {
+                    Option<CrAttempt>.Some { value: cr_attempt(cut, new_t.clone())? }
+                } catch { _ => Option<CrAttempt>.None }
+                match att {
+                    .None => 16u64,
+                    .Some(a) => {
+                        std.sim.Disk.crash(cut)
+                        let valid: bool = try {
+                            cr_validate(old_hash, a.acked, old_t.clone(), new_t.clone())?
+                        } catch { _ => false }
+                        if valid {
+                            if a.acked is .Some { 3u64 } else { 5u64 }
+                        } else { 32u64 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "crash: injected write failures at each step leave only complete commits" {
+    let acked: u64 = 0u64
+    let failed: u64 = 0u64
+    let cuts: u64 = 72u64
+    for cut in 1u64..cuts {
+        let r: u64 = provide { std.sim.SimDisk } { cr_crash_case(cut) }
+        // 3 = complete new commit acknowledged; 5 = complete old commit after a failed write.
+        assert r == 3u64 || r == 5u64
+        if r == 3u64 { acked += 1u64 }
+        if r == 5u64 { failed += 1u64 }
+    }
+    // The sweep must cover both outcomes: some failures and some successes.
+    assert acked >= 2u64
+    assert failed >= 2u64
+    assert acked + failed == cuts - 1u64
+}
