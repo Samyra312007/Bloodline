@@ -2,7 +2,7 @@
 
 `bl` is a small embedded table database that keeps every version, in the spirit of Git for tables. It is written in Blood and runs as a library plus one command-line program for a single writer on one machine. There is no server and no network protocol.
 
-Version 0.1 is the first format: tables with typed columns, content-addressed history, branches, diff, three-way merge with explicit conflict resolution, safe schema migrations, time travel, and SQL `SELECT` over any past snapshot.
+Version 0.1 is the first format: tables with typed columns, content-addressed history, branches, diff, three-way merge with explicit conflict resolution, safe schema migrations, garbage collection, time travel, and SQL `SELECT` over any past snapshot.
 
 ## Requirements
 
@@ -84,6 +84,7 @@ The default repository directory is `.bl`. Use `--db DIR` (or `-d DIR`) before o
 | `bl sql REV "SELECT ..."` | Run one read-only query against a snapshot. |
 | `bl show [REV] [TABLE]` | Show commit metadata, tables, or one table as TSV. |
 | `bl fsck` | Verify format tag, every hash, commit/root/parent link, refs, head, pending merges, and report orphans. |
+| `bl gc` | Remove unreachable history and orphan objects while keeping branches and pending merges. |
 
 A `REV` may be `HEAD`, a branch name, a full 64-hex commit hash, or a unique hex prefix of at least four digits.
 
@@ -117,6 +118,16 @@ Operations run in order on a copy of the table, and the result is validated befo
 
 The CLI command is available through the library as `Repo.migrate_table(branch, table_name, ops, author, time_ns, message)`, and pure plan application is `apply_migration(table, ops)`.
 
+## Garbage collection
+
+`bl gc` removes data that no branch or pending merge needs:
+
+- Roots are every branch ref, HEAD, and both sides (`ours` and `theirs`) of every pending merge. Their commit histories, snapshot roots, table roots, and chunks are kept.
+- Any commit record not reachable from those roots is removed. Then any object under `obj/` not referenced by a kept commit is removed. This includes orphan objects left by crashes and objects used only by unreachable history.
+- Branch refs, HEAD, and `merge/<branch>` pending records are never changed or deleted. A pending merge stays resolvable even if its source branch was deleted.
+- `gc` runs `fsck` first. If the repository fails `fsck`, `gc` refuses to delete anything. All deletions go in one `kv` write batch, so a crash leaves either all old data or all deletions applied. A second `gc` removes nothing.
+- The command prints how many commits and objects were removed and kept.
+
 ## Merge rules
 
 Merging uses the common ancestor of the target branch and the source. The rules are implemented in `merge.blood` and tested in `merge_tests.blood`:
@@ -148,7 +159,7 @@ Output is tab-separated with a header row. `NULL` prints as `NULL`, blobs print 
 - A schema migration writes a new table root (with the new schema and rewritten chunks) under the same table name. Old table roots and chunks are untouched, so old snapshots keep decoding with their original schema.
 - A snapshot root maps table names to table-root hashes. A commit record contains the snapshot root, parent commits, author, time, and message.
 - Keys: `obj/<hash>` stores objects, `commit/<hash>` stores commit records, `ref/<branch>` stores a raw 32-byte commit hash, `head` stores the current branch name, `merge/<branch>` stores a pending merge, and `meta/format` stores the format version (`1`).
-- Objects are written before the commit record and branch ref. The commit record and branch-ref update happen in one `kv` write batch, so a reader sees either the old tip or the new tip. A crash can leave unreferenced objects; `fsck` reports them as orphans, and v0.1 has no garbage collector.
+- Objects are written before the commit record and branch ref. The commit record and branch-ref update happen in one `kv` write batch, so a reader sees either the old tip or the new tip. A crash can leave unreferenced objects; `fsck` reports them as orphans, and `bl gc` removes them.
 - Table schema changes are explicit migrations; normal commits still keep an existing table's schema immutable. Format version 1 is the v0.1 format; the version tag is stored in `meta/format` and in binary records so future changes can be rejected explicitly.
 - Hashing is integrity, not encryption. Repository files are not encrypted.
 
@@ -158,10 +169,10 @@ The format and repository layers use only content hashes and atomic `kv` batches
 
 - One writer at a time per repository directory (enforced by the `kv` lock).
 - No server, sync, replication, or PostgreSQL protocol.
-- No SQL writes, secondary indexes, garbage collection, or automatic conflict resolution.
+- No SQL writes, secondary indexes, or automatic conflict resolution.
 - Schema migrations support `add`, `rename`, and `drop` only; they do not convert column types, and conflicting schema changes need a whole-table choice.
 - `sql` reads the entire queried snapshot into memory and allows one `SELECT` per call.
-- Branch deletion does not delete history. `fsck` reports orphan objects but keeps them.
+- Branch deletion does not delete history immediately. `gc` removes unreachable history and orphan objects; `fsck` only reports orphans.
 
 ## Tests
 
@@ -176,6 +187,7 @@ The test files cover:
 - `merge_tests.blood`: hand-written merge rules first, then generated-input property tests with shrinking for no lost updates, conflict reporting, and merge symmetry.
 - `migration_tests.blood`: pure add/rename/drop rules, key handling, invalid plan rejection, old snapshot and SQL readability after migrations, branch isolation, schema-change merge rules, and CLI spec parsing.
 - `model_tests.blood`: a `verify` finite model proving commits stay immutable, branches do not move backward or abandon commits, and merge commits keep the union of both sides' changes.
+- `gc_tests.blood`: removes orphan objects and unreachable commits, keeps branches, old snapshots, and pending merges (including a deleted source branch), resolves the pending merge after `gc`, checks idempotence, and refuses to delete when `fsck` fails.
 - `repo_tests.blood`: commits, parents, branches, fast-forward and merge commits, conflict/pending/resolve, lock, time travel, schema rejection, corruption detection, and `fsck`.
 - `sql_tests.blood`: identical queries against `bl`'s SQL path and rows loaded independently into SQLite; TSV rules; rejected writes.
 - `crash_tests.blood`: the simulated file system fails writes at each step; after crash/reopen every case shows either the complete old commit or the complete acknowledged new commit, followed by `fsck`.

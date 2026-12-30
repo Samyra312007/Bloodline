@@ -1,9 +1,9 @@
 /// Command-line tool for bl: init, commit, branch, log, diff, merge, resolve,
-/// sql, show, fsck. All data access goes through the library in namespace bl.
+/// sql, show, migrate, gc, fsck. All data access goes through the library in namespace bl.
 namespace bl
 
 fn usage() -> str {
-    "bl - a small versioned table database\n\nusage: bl [--db DIR] <command> [args]\n\ncommands:\n  init                         create a repository (default dir .bl)\n  commit -m MSG [--table F]... [--delete T]... [--branch B] [--author A]\n                               save table changes; --table reads a JSON table file\n  branch                       list branches\n  branch <name> [from]         create a branch (default from HEAD)\n  branch delete <name>         delete a branch\n  branch switch <name>         move HEAD to a branch\n  switch <name>                move HEAD to a branch\n  log [rev] [-n N]             list commits from HEAD or rev\n  diff [revA] [revB]           compare two versions (default HEAD)\n  merge <rev> [-m MSG] [--on B] three-way merge into B (default HEAD branch)\n  resolve --side ours|theirs [ID] [--all] [--on B]\n                               resolve merge conflicts, one or all\n  sql <rev> <SELECT ...>       run SELECT on a snapshot\n  show [rev] [table]           show commit details, or one table\n  fsck                         verify every hash and link\n\ncommon flags: --db DIR (or BL_DB), --author NAME (or BL_AUTHOR), --time NS\n"
+    "bl - a small versioned table database\n\nusage: bl [--db DIR] <command> [args]\n\ncommands:\n  init                         create a repository (default dir .bl)\n  commit -m MSG [--table F]... [--delete T]... [--branch B] [--author A]\n                               save table changes; --table reads a JSON table file\n  branch                       list branches\n  branch <name> [from]         create a branch (default from HEAD)\n  branch delete <name>         delete a branch\n  branch switch <name>         move HEAD to a branch\n  switch <name>                move HEAD to a branch\n  log [rev] [-n N]             list commits from HEAD or rev\n  diff [revA] [revB]           compare two versions (default HEAD)\n  merge <rev> [-m MSG] [--on B] three-way merge into B (default HEAD branch)\n  resolve --side ours|theirs [ID] [--all] [--on B]\n                               resolve merge conflicts, one or all\n  sql <rev> <SELECT ...>       run SELECT on a snapshot\n  show [rev] [table]           show commit details, or one table\n  gc                           remove unreachable commits and orphan objects\n  fsck                         verify every hash and link\n\ncommon flags: --db DIR (or BL_DB), --author NAME (or BL_AUTHOR), --time NS\n"
 }
 
 fn out(s: str) needs { std.sys.Stdio } fails { Error } {
@@ -758,6 +758,21 @@ fn cmd_migrate(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock
     0u8
 }
 
+fn cmd_gc(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--db" || a == "-d" { let _ = opt_value(args, i, a)?; i += 2u64 }
+        else { fail Error.Usage }
+    }
+    let dir: str = db_dir(args)
+    let repo: Repo = Repo.open(dir)?
+    defer repo.close()?
+    let g: GcReport = repo.gc()?
+    out("ok: removed ${g.commits_removed} commits and ${g.objects_removed} objects; kept ${g.commits_kept} commits and ${g.objects_kept} objects\n")?
+    0u8
+}
+
 fn cmd_fsck(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let i: u64 = 0u64
     while i < args.len() {
@@ -795,6 +810,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
     if cmd == "sql" { return cmd_sql(rest)? }
     if cmd == "show" { return cmd_show(rest)? }
     if cmd == "migrate" { return cmd_migrate(rest)? }
+    if cmd == "gc" { return cmd_gc(rest)? }
     if cmd == "fsck" { return cmd_fsck(rest)? }
     fail Error.Usage
 }

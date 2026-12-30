@@ -38,6 +38,13 @@ pub struct FsckReport {
     pub orphans: u64,
 }
 
+pub struct GcReport {
+    pub commits_removed: u64,
+    pub objects_removed: u64,
+    pub commits_kept: u64,
+    pub objects_kept: u64,
+}
+
 // ---- kv helpers -----------------------------------------------------------
 
 fn map_kv(e: kv.Error) -> Error {
@@ -706,6 +713,95 @@ pub fn Repo.load_pending(mut r: Repo, branch: str) -> Option<Pending> needs { st
 
 pub fn Repo.clear_pending(mut r: Repo, branch: str) -> () needs { std.sys.Fs } fails { Error } {
     if kv_get(mut r.db, pending_key(branch))? is .Some { kv_delete(mut r.db, pending_key(branch))? }
+}
+
+// ---- garbage collection ----------------------------------------------------
+
+fn gc_push_hash(mut seen: std.Set<str>, mut queue: Vec<[u8; 32]>, h: [u8; 32]) {
+    if seen.insert(hash_hex(h)) { queue.push(h) }
+}
+
+/// Removes commits that no branch or pending merge can reach, then removes
+/// objects that no reaching commit references. Branches, refs, head, pending
+/// merges, and every commit/object they need are kept. Refuses to delete
+/// anything when fsck rejects the repository; all deletes go in one kv batch.
+pub fn Repo.gc(mut r: Repo) -> GcReport needs { std.sys.Fs } fails { Error } {
+    let checked: FsckReport = r.fsck()?
+    let before_commits: u64 = checked.commits
+    let before_objects: u64 = checked.objects
+    // Roots: every branch tip and both sides of every pending merge.
+    let reachable: std.Set<str> = std.Set.new<str>()
+    let queue: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+    let refs: Vec<kv.Entry> = kv_scan_prefix(r.db, "ref/")?
+    for i in 0..refs.len() {
+        let h: [u8; 32] = bytes_to_hash(refs[i].value.clone())?
+        gc_push_hash(mut reachable, mut queue, h)
+    }
+    let pendings: Vec<kv.Entry> = kv_scan_prefix(r.db, "merge/")?
+    for i in 0..pendings.len() {
+        let p: Pending = decode_pending(pendings[i].value.view_of())?
+        gc_push_hash(mut reachable, mut queue, p.ours)
+        gc_push_hash(mut reachable, mut queue, p.theirs)
+    }
+    let at: u64 = 0u64
+    while at < queue.len() {
+        let h: [u8; 32] = queue[at]
+        at += 1u64
+        let c: Commit = r.read_commit(h)?
+        for pi in 0..c.parents.len() {
+            let p: [u8; 32] = c.parents[pi]
+            gc_push_hash(mut reachable, mut queue, p)
+        }
+    }
+    // Objects referenced by any reachable commit snapshot, table root, or chunk.
+    let referenced: std.Set<str> = std.Set.new<str>()
+    for i in 0..queue.len() {
+        let c: Commit = r.read_commit(queue[i])?
+        let _ = referenced.insert(hash_hex(c.root))
+        let root_bytes: Vec<u8> = r.read_object(c.root)?
+        let snap: Snapshot = decode_snapshot(root_bytes.view_of())?
+        for ti in 0..snap.tables.len() {
+            let se_root: [u8; 32] = snap.tables[ti].root
+            let _ = referenced.insert(hash_hex(se_root))
+            let rb: Vec<u8> = r.read_object(se_root)?
+            let tr: TableRoot = decode_table_root(rb.view_of())?
+            for ci in 0..tr.chunks.len() {
+                let _ = referenced.insert(hash_hex(tr.chunks[ci]))
+            }
+        }
+    }
+    let batch: kv.WriteBatch = kv.WriteBatch.new()
+    let commits_removed: u64 = 0u64
+    let centries: Vec<kv.Entry> = kv_scan_prefix(r.db, "commit/")?
+    for i in 0..centries.len() {
+        let key: str = utf8(centries[i].key.clone())?
+        if key.len() != 71u64 { fail Error.Corrupt }
+        let h: [u8; 32] = parse_hash(key[7u64..key.len()])?
+        if !reachable.contains(hash_hex(h)) {
+            batch.delete(centries[i].key.view_of())
+            commits_removed += 1u64
+        }
+    }
+    let objects_removed: u64 = 0u64
+    let objs: Vec<kv.Entry> = kv_scan_prefix(r.db, "obj/")?
+    for i in 0..objs.len() {
+        let key: str = utf8(objs[i].key.clone())?
+        if key.len() != 68u64 { fail Error.Corrupt }
+        let h: [u8; 32] = parse_hash(key[4u64..key.len()])?
+        if !referenced.contains(hash_hex(h)) {
+            batch.delete(objs[i].key.view_of())
+            objects_removed += 1u64
+        }
+    }
+    if commits_removed + objects_removed > 0u64 {
+        kv_write_batch(mut r.db, batch)?
+    }
+    GcReport {
+        commits_removed,
+        objects_removed,
+        commits_kept: before_commits - commits_removed,
+        objects_kept: before_objects - objects_removed,
+    }
 }
 
 // ---- fsck -----------------------------------------------------------------

@@ -1,0 +1,185 @@
+namespace bl
+
+fn gc_cols() -> Vec<Column> {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "name", ty: .Text })
+    cols.push(Column { name: "n", ty: .Int })
+    cols
+}
+
+fn gc_row(id: i64, name: str, n: i64) -> Vec<Value> {
+    let r: Vec<Value> = Vec.new<Value>()
+    r.push(.Int(id))
+    r.push(.Text(name.clone()))
+    r.push(.Int(n))
+    r
+}
+
+fn gc_users() -> Table fails { Error } {
+    let t: Table = Table.new("users", gc_cols(), 0u64)?
+    t.put(gc_row(1i64, "a", 10i64))?
+    t.put(gc_row(2i64, "b", 20i64))?
+    t
+}
+
+fn gc_with(t: Table, id: i64, name: str, n: i64) -> Table fails { Error } {
+    let c: Table = t.clone()
+    c.put(gc_row(id, name, n))?
+    c
+}
+
+test "gc: removes orphan objects and unreachable commits, keeps branches and pending merges" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_gc")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    let r: Repo = Repo.init(dir)?
+    defer r.close()?
+    let base: Table = gc_users()?
+    let h0: [u8; 32] = r.commit_changes(.None, [base.clone()], [], "ada", 100i64, "base")?
+
+    // A live branch with divergence.
+    let _ = r.create_branch("feature", .None)?
+    let _ = r.switch_branch("feature")?
+    let f1: Table = gc_with(base.clone(), 1i64, "feature1", 11i64)?
+    let hf1: [u8; 32] = r.commit_changes(.None, [f1.clone()], [], "ada", 110i64, "feature one")?
+    let f2: Table = gc_with(f1.clone(), 2i64, "feature2", 22i64)?
+    let hf2: [u8; 32] = r.commit_changes(.None, [f2.clone()], [], "ada", 120i64, "feature two")?
+    let _ = r.switch_branch("main")?
+    let main_old: Table = gc_with(base.clone(), 1i64, "main-old", 41i64)?
+    let hm: [u8; 32] = r.commit_changes(.None, [main_old.clone()], [], "ada", 130i64, "main old")?
+
+    // A conflicting branch whose pending merge must keep its whole history.
+    let _ = r.create_branch("topic", .None)?
+    let _ = r.switch_branch("topic")?
+    let topic1: Table = gc_with(base.clone(), 1i64, "theirs1", 41i64)?
+    let htopic1: [u8; 32] = r.commit_changes(.None, [topic1.clone()], [], "bob", 200i64, "topic one")?
+    let topic_t: Table = gc_with(topic1.clone(), 1i64, "theirs", 41i64)?
+    let ht: [u8; 32] = r.commit_changes(.None, [topic_t.clone()], [], "bob", 210i64, "topic two")?
+    let _ = r.switch_branch("main")?
+    let main_t: Table = gc_with(base.clone(), 1i64, "ours", 41i64)?
+    let ho: [u8; 32] = r.commit_changes(.None, [main_t.clone()], [], "ada", 300i64, "main change")?
+    let out: MergeOutcome = r.finalize_merge("main", "topic", Vec.new<Side>(), "ada", 400i64, "merge topic")?
+    assert out.status is .Conflicts && out.conflicts.len() == 1u64
+    r.save_pending(Pending {
+        branch: "main",
+        ours: ho,
+        theirs: ht,
+        author: "ada",
+        time_ns: 400i64,
+        message: "merge topic",
+        choices: Vec.new<Side>(),
+    })?
+    r.delete_branch("topic")?
+    assert r.branch_ref("topic")? is .None
+
+    // An unreachable branch: delete it, then its commits and objects should go.
+    let _ = r.create_branch("trash", .None)?
+    let _ = r.switch_branch("trash")?
+    let trash1: Table = gc_with(base.clone(), 1i64, "trash1", 31i64)?
+    let htrash1: [u8; 32] = r.commit_changes(.None, [trash1.clone()], [], "eve", 500i64, "trash one")?
+    let trash2: Table = gc_with(trash1.clone(), 1i64, "trash2", 32i64)?
+    let htrash2: [u8; 32] = r.commit_changes(.None, [trash2.clone()], [], "eve", 510i64, "trash two")?
+    let _ = r.switch_branch("main")?
+    r.delete_branch("trash")?
+    assert r.branch_ref("trash")? is .None
+
+    // Two orphan objects that no commit references.
+    let _ = r.put_object(std.bytes.of_str("gc orphan one"))?
+    let _ = r.put_object(std.bytes.of_str("gc orphan two"))?
+
+    let before: FsckReport = r.fsck()?
+    assert before.branches == 2u64 && before.pending == 1u64 && before.orphans == 2u64
+    assert before.commits == 9u64
+
+    let g: GcReport = r.gc()?
+    assert g.commits_removed == 2u64 && g.commits_kept == 7u64
+    assert g.objects_removed >= 2u64
+    assert g.objects_kept == before.objects - g.objects_removed
+
+    let after: FsckReport = r.fsck()?
+    assert after.commits == 7u64
+    assert after.objects == before.objects - g.objects_removed
+    assert after.branches == 2u64 && after.pending == 1u64 && after.orphans == 0u64
+
+    // Branches, their snapshots, and old reachable snapshots all survive.
+    assert r.branch_ref("main")? is .Some { value: mh } && mh == ho
+    assert r.branch_ref("feature")? is .Some { value: fh } && fh == hf2
+    assert r.table_at(h0, "users")? == base
+    assert r.table_at(hm, "users")? == main_old
+    assert r.table_at(ho, "users")? == main_t
+    assert r.table_at(hf2, "users")? == f2
+
+    // Unreachable commits and their objects are gone.
+    assert (try r.read_commit(htrash1)) is .Err { .. }
+    assert (try r.read_commit(htrash2)) is .Err { .. }
+
+    // The pending merge and both of its sides are still intact after its
+    // source branch was deleted.
+    let p: Pending = r.load_pending("main")? ?? fail Error.Corrupt
+    assert p.ours == ho && p.theirs == ht
+    assert r.table_at(htopic1, "users")? == topic1
+    assert r.table_at(ht, "users")? == topic_t
+
+    // The pending merge can still be resolved after gc.
+    let choice: Vec<Side> = Vec.new<Side>()
+    choice.push(.Theirs)
+    let src: str = hash_hex(p.theirs)
+    let preview: MergePreview = r.merge_preview("main", src, choice.clone())?
+    assert preview.status is .Merged && preview.tables.len() == 1u64
+    let resolved: MergeOutcome = r.finalize_merge("main", src, choice, p.author.clone(), p.time_ns, p.message.clone())?
+    assert resolved.status is .Merged && resolved.conflicts.len() == 0u64
+    assert r.table_at(resolved.commit, "users")? == topic_t
+    r.clear_pending("main")?
+    assert r.load_pending("main")? is .None
+
+    // A second gc is a no-op, and fsck stays clean.
+    let before2: FsckReport = r.fsck()?
+    let g2: GcReport = r.gc()?
+    assert g2.commits_removed == 0u64 && g2.objects_removed == 0u64
+    assert g2.commits_kept == before2.commits && g2.objects_kept == before2.objects
+    let after2: FsckReport = r.fsck()?
+    assert after2.orphans == 0u64 && after2.pending == 0u64
+    }
+}
+
+test "gc: refuses to delete anything when fsck fails" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_gcbad")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    {
+        let r: Repo = Repo.init(dir)?
+        defer r.close()?
+        let _h: [u8; 32] = r.commit_changes(.None, [gc_users()?], [], "ada", 100i64, "one")?
+        let _ = r.put_object(std.bytes.of_str("kept orphan"))?
+    }
+    // Add a malformed commit key so fsck rejects the repository.
+    {
+        let db: kv.KvDb = try { kv.KvDb.open(dir)? } catch { _ => fail Error.Io }
+        defer kv_close(move db)?
+        kv_put(mut db, "commit/bad", std.bytes.of_str("junk"))?
+    }
+    {
+        let r: Repo = Repo.open(dir)?
+        defer r.close()?
+        assert (try r.fsck()) is .Err { .. }
+        assert (try r.gc()) is .Err { .. }
+    }
+    // Remove the injected bad key. The orphan must still be there: gc did
+    // nothing while fsck was failing.
+    {
+        let db: kv.KvDb = try { kv.KvDb.open(dir)? } catch { _ => fail Error.Io }
+        defer kv_close(move db)?
+        kv_delete(mut db, "commit/bad")?
+    }
+    let r2: Repo = Repo.open(dir)?
+    defer r2.close()?
+    let rep: FsckReport = r2.fsck()?
+    assert rep.orphans == 1u64 && rep.commits == 1u64
+    let g: GcReport = r2.gc()?
+    assert g.commits_removed == 0u64 && g.objects_removed == 1u64
+    assert r2.fsck()?.orphans == 0u64
+    }
+}
