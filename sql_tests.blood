@@ -1,0 +1,162 @@
+namespace bl
+
+fn sq_users() -> Table fails { Error } {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "name", ty: .Text })
+    cols.push(Column { name: "n", ty: .Int })
+    cols.push(Column { name: "tag", ty: .Bytes })
+    let t: Table = Table.new("users", cols, 0u64)?
+    for i in 0..12u64 {
+        let r: Vec<Value> = Vec.new<Value>()
+        r.push(.Int((i + 1u64).to_i64()))
+        r.push(.Text("r${i + 1u64}"))
+        r.push(.Int(((i * 7u64).to_i64()) - 10i64))
+        let tag: Vec<u8> = Vec.new<u8>()
+        tag.push(i.to_u8())
+        tag.push(0xffu8)
+        r.push(.Bytes(tag))
+        t.put(r)?
+    }
+    // Make one negative value and one row with an empty blob and NULL-like absent tag.
+    let special: Vec<Value> = Vec.new<Value>()
+    special.push(.Int(99i64))
+    special.push(.Text("z-last"))
+    special.push(.Int(-500i64))
+    special.push(.Bytes(Vec.new<u8>()))
+    t.put(special)?
+    t
+}
+
+fn sq_tags() -> Table fails { Error } {
+    let cols: Vec<Column> = Vec.new<Column>()
+    cols.push(Column { name: "id", ty: .Int })
+    cols.push(Column { name: "label", ty: .Text })
+    let t: Table = Table.new("tags", cols, 0u64)?
+    for i in 0..12u64 {
+        let r: Vec<Value> = Vec.new<Value>()
+        r.push(.Int((i + 1u64).to_i64()))
+        r.push(.Text("label ${i + 1u64}"))
+        t.put(r)?
+    }
+    t.put(rt_sql_row(99i64, "label 99"))?
+    t
+}
+
+fn rt_sql_row(id: i64, label: str) -> Vec<Value> {
+    let r: Vec<Value> = Vec.new<Value>()
+    r.push(.Int(id))
+    r.push(.Text(label.clone()))
+    r
+}
+
+fn sq_create_sql(t: Table) -> str {
+    let s: str = "CREATE TABLE \"${t.name}\" ("
+    for i in 0..t.columns.len() {
+        if i > 0u64 { s.push(", ") }
+        let ty: str = match t.columns[i].ty { .Int => "INTEGER", .Text => "TEXT", .Bytes => "BLOB" }
+        s.push("\"${t.columns[i].name}\" ${ty}")
+    }
+    s.push(", PRIMARY KEY(\"${t.columns[t.pk].name}\"))")
+    s
+}
+
+fn sq_bound(v: Value) -> bsqlite.OwnedVal {
+    match v {
+        .Int(i) => bsqlite.OwnedVal.Int(i),
+        .Text(s) => bsqlite.OwnedVal.text(s),
+        .Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
+    }
+}
+
+fn sq_sqlval(v: bsqlite.OwnedVal) -> SqlValue {
+    match v {
+        .Null => .Null,
+        .Int(i) => .Int(i),
+        .Real(f) => .Real(f),
+        .Text(b) => .Text(b.clone()),
+        .Blob(b) => .Blob(b.clone()),
+    }
+}
+
+/// Independent path: build the same rows in a fresh SQLite database directly,
+/// without using bl's query module.
+fn sq_bsqlite_query(tables: [Table], query: str) -> QueryTable needs { std.sys.Fs } fails { Error } {
+    let db: bsqlite.Database = match (try bsqlite.Database.open_memory_rw()) {
+        .Ok(v) => v,
+        .Err(_) => fail Error.Sql,
+    }
+    defer bsqlite.Database.close(move db)
+    for ti in 0..tables.len() {
+        let t: Table = tables[ti].clone()
+        match (try db.exec(sq_create_sql(t))) {
+            .Ok(_) => (),
+            .Err(_) => fail Error.Sql,
+        }
+        let q: str = "INSERT INTO \"${t.name}\" VALUES ("
+        for ci in 0..t.columns.len() {
+            if ci > 0u64 { q.push(", ") }
+            q.push("?")
+        }
+        q.push(")")
+        for ri in 0..t.rows.len() {
+            let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity<bsqlite.OwnedVal>(t.columns.len())
+            for ci in 0..t.columns.len() { params.push(sq_bound(t.rows[ri][ci])) }
+            match (try db.exec_params(q, params.view_of())) {
+                .Ok(_) => (),
+                .Err(_) => fail Error.Sql,
+            }
+        }
+    }
+    let rs: bsqlite.RowSet = match (try db.query(query)) {
+        .Ok(v) => v,
+        .Err(_) => fail Error.Sql,
+    }
+    let cols: Vec<str> = Vec.with_capacity<str>(rs.columns.len())
+    for i in 0..rs.columns.len() { cols.push(rs.columns[i].name.clone()) }
+    let rows: Vec<Vec<SqlValue>> = Vec.with_capacity<Vec<SqlValue>>(rs.rows.len())
+    for ri in 0..rs.rows.len() {
+        let vals: Vec<SqlValue> = Vec.with_capacity<SqlValue>(rs.rows[ri].vals.len())
+        for ci in 0..rs.rows[ri].vals.len() { vals.push(sq_sqlval(rs.rows[ri].vals[ci].clone())) }
+        rows.push(vals)
+    }
+    QueryTable { columns: cols, rows }
+}
+
+test "sql: SELECT answers match rows loaded independently into SQLite" {
+    provide { std.sys.Host } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bl_sql")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    let users: Table = sq_users()?
+    let tags: Table = sq_tags()?
+    let r: Repo = Repo.init(dir)?
+    defer r.close()?
+    let h: [u8; 32] = r.commit_changes(.None, [users.clone(), tags.clone()], [], "ada", 100i64, "sql data")?
+    let tables: Vec<Table> = r.load_tables_at(h)?
+    assert tables.len() == 2u64
+    let queries: Vec<str> = Vec.new<str>()
+    queries.push("SELECT id, name, n FROM users WHERE n > 10 ORDER BY id")
+    queries.push("SELECT COUNT(*) AS c, SUM(n) AS total, MIN(n) AS lo, MAX(n) AS hi FROM users")
+    queries.push("SELECT name, n FROM users WHERE name LIKE 'r1%' ORDER BY name DESC LIMIT 5")
+    queries.push("SELECT id, hex(tag) AS h, length(tag) AS len FROM users ORDER BY id")
+    queries.push("SELECT id, NULL AS nothing, 1.5 AS ratio FROM users WHERE id = 1")
+    queries.push("SELECT u.name, t.label FROM users u JOIN tags t ON t.id = u.id WHERE u.n > 0 ORDER BY u.id")
+    queries.push("SELECT tag FROM users WHERE id = 2")
+    queries.push("SELECT name FROM users WHERE n < 0 ORDER BY name")
+    for qi in 0..queries.len() {
+        let q: str = queries[qi].clone()
+        let got: QueryTable = run_select(tables.view_of(), q.clone())?
+        let want: QueryTable = sq_bsqlite_query(tables.view_of(), q.clone())?
+        assert got == want
+        assert got.columns.len() == want.columns.len()
+        assert got.to_tsv().len() > 0u64
+    }
+    // TSV rendering rules: NULL and blobs have fixed text forms.
+    let one: QueryTable = run_select(tables.view_of(), "SELECT NULL AS n, X'00FF' AS b")?
+    assert one.to_tsv() == "n\tb\nNULL\tX'00ff'\n"
+    // SQL writes are not part of v0.1.
+    assert (try run_select(tables.view_of(), "DELETE FROM users")) is .Err { .. }
+    assert (try run_select(tables.view_of(), "SELECT * FROM missing")) is .Err { .. }
+    }
+}
