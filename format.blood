@@ -21,6 +21,7 @@ pub enum Error {
     NoChanges,
     NoCommit,
     Unsupported,
+    NotInitialized,
     Locked,
     Sql,
     Usage,

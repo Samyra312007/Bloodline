@@ -1,0 +1,741 @@
+/// Durable repository on top of kv. Objects are named by the BLAKE3 hash of
+/// their bytes; branches and commits are links between hashes. One Repo holds
+/// the kv writer lock, so there is one writer per directory.
+namespace bl
+
+pub struct Repo {
+    db: kv.KvDb,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum MergeStatus { UpToDate, FastForward, Merged, Conflicts }
+
+pub struct MergeOutcome {
+    pub status: MergeStatus,
+    pub commit: [u8; 32],
+    pub base: Option<[u8; 32]>,
+    pub conflicts: Vec<Conflict>,
+}
+
+pub struct BranchInfo {
+    pub name: str,
+    pub current: bool,
+    pub commit: Option<[u8; 32]>,
+}
+
+pub struct CommitInfo {
+    pub hash: [u8; 32],
+    pub commit: Commit,
+}
+
+pub struct FsckReport {
+    pub objects: u64,
+    pub commits: u64,
+    pub branches: u64,
+    pub pending: u64,
+    pub tables: u64,
+    pub rows: u64,
+    pub orphans: u64,
+}
+
+// ---- kv helpers -----------------------------------------------------------
+
+fn map_kv(e: kv.Error) -> Error {
+    match e {
+        .Corrupt => Error.Corrupt,
+        .NotFound => Error.NotFound,
+        .Locked => Error.Locked,
+        .Usage => Error.Usage,
+        .KeyTooLarge => Error.Invalid,
+        .InvalidOption => Error.Invalid,
+        _ => Error.Io,
+    }
+}
+
+fn kv_open(dir: str) -> kv.KvDb needs { std.sys.Fs } fails { Error } {
+    try { kv.KvDb.open(dir)? } catch { e => fail map_kv(e) }
+}
+
+fn kv_close(move db: kv.KvDb) needs { std.sys.Fs } fails { Error } {
+    try { kv.KvDb.close(move db)? } catch { e => fail map_kv(e) }
+}
+
+fn discard_close(move db: kv.KvDb) needs { std.sys.Fs } {
+    let _ = try kv_close(move db)
+    ()
+}
+
+fn kv_get(mut db: kv.KvDb, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let k: Vec<u8> = std.bytes.of_str(key)
+    try { db.get(k.view_of())? } catch { e => fail map_kv(e) }
+}
+
+fn kv_exists(mut db: kv.KvDb, key: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let k: Vec<u8> = std.bytes.of_str(key)
+    try { db.contains(k.view_of())? } catch { e => fail map_kv(e) }
+}
+
+fn kv_put(mut db: kv.KvDb, key: str, val: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let k: Vec<u8> = std.bytes.of_str(key)
+    try { db.put(k.view_of(), val.view_of())? } catch { e => fail map_kv(e) }
+}
+
+fn kv_delete(mut db: kv.KvDb, key: str) needs { std.sys.Fs } fails { Error } {
+    let k: Vec<u8> = std.bytes.of_str(key)
+    try { db.delete(k.view_of())? } catch { e => fail map_kv(e) }
+}
+
+fn kv_write_batch(mut db: kv.KvDb, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Error } {
+    try { db.write_batch(batch)? } catch { e => fail map_kv(e) }
+}
+
+fn kv_scan_prefix(db: kv.KvDb, prefix: str) -> Vec<kv.Entry> needs { std.sys.Fs } fails { Error } {
+    let p: Vec<u8> = std.bytes.of_str(prefix)
+    try { db.scan_prefix(p.view_of())? } catch { e => fail map_kv(e) }
+}
+
+fn kv_scan_all(db: kv.KvDb) -> Vec<kv.Entry> needs { std.sys.Fs } fails { Error } {
+    try { db.scan(.None, .None)? } catch { e => fail map_kv(e) }
+}
+
+fn hash_bytes(h: [u8; 32]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..32u64 { b.push_byte(h[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn bytes_to_hash(raw: Vec<u8>) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    if raw.len() != 32u64 { fail Error.Corrupt }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    out
+}
+
+fn utf8(raw: Vec<u8>) -> str needs { std.sys.Fs } fails { Error } {
+    std.text.from_utf8_slice(raw.view_of()) ?? fail Error.Corrupt
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.exists(path)? } catch { _ => fail Error.Io }
+}
+
+// ---- lifecycle ------------------------------------------------------------
+
+fn format_tag() -> str { "${FORMAT_VERSION}" }
+
+pub fn Repo.init(dir: str) -> Repo needs { std.sys.Fs } fails { Error } {
+    let db: kv.KvDb = kv_open(dir)?
+    let existing: Option<Vec<u8>> = match (try kv_get(mut db, "meta/format")) {
+        .Ok(v) => v,
+        .Err(e) => { discard_close(move db); fail e }
+    }
+    if existing is .Some {
+        kv_close(move db)?
+        fail Error.AlreadyExists
+    }
+    let all: Vec<kv.Entry> = match (try kv_scan_all(db)) {
+        .Ok(v) => v,
+        .Err(e) => { discard_close(move db); fail e }
+    }
+    if all.len() > 0u64 {
+        kv_close(move db)?
+        fail Error.AlreadyExists
+    }
+    let batch: kv.WriteBatch = kv.WriteBatch.new()
+    batch.put(std.bytes.of_str("meta/format").view_of(), std.bytes.of_str(format_tag()).view_of())
+    batch.put(std.bytes.of_str("head").view_of(), std.bytes.of_str("main").view_of())
+    match (try kv_write_batch(mut db, batch)) {
+        .Ok(_) => (),
+        .Err(e) => { discard_close(move db); fail e }
+    }
+    Repo { db }
+}
+
+pub fn Repo.open(dir: str) -> Repo needs { std.sys.Fs } fails { Error } {
+    if !fs_exists(dir)? { fail Error.NotInitialized }
+    let db: kv.KvDb = kv_open(dir)?
+    let fmt: Option<Vec<u8>> = match (try kv_get(mut db, "meta/format")) {
+        .Ok(v) => v,
+        .Err(e) => { discard_close(move db); fail e }
+    }
+    match fmt {
+        .None => { discard_close(move db); fail Error.NotInitialized }
+        .Some(raw) => {
+            let tag: str = match (try utf8(raw)) {
+                .Ok(v) => v,
+                .Err(e) => { discard_close(move db); fail e }
+            }
+            if tag != format_tag() { discard_close(move db); fail Error.Unsupported }
+        }
+    }
+    let head: Option<Vec<u8>> = match (try kv_get(mut db, "head")) {
+        .Ok(v) => v,
+        .Err(e) => { discard_close(move db); fail e }
+    }
+    if head is .None { discard_close(move db); fail Error.Corrupt }
+    Repo { db }
+}
+
+pub fn Repo.close(move r: Repo) needs { std.sys.Fs } fails { Error } {
+    let Repo { db } = move r
+    kv_close(move db)?
+}
+
+// ---- object store ---------------------------------------------------------
+
+/// Writes bytes under their hash. Writing an existing object is a no-op.
+pub fn Repo.put_object(mut r: Repo, bytes: Vec<u8>) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    let h: [u8; 32] = std.hash.blake3(bytes.view_of())
+    let key: str = hash_object_key(h)
+    if !kv_exists(mut r.db, key)? { kv_put(mut r.db, key, bytes)? }
+    h
+}
+
+fn Repo.put_known_object(mut r: Repo, obj: ObjectWrite) needs { std.sys.Fs } fails { Error } {
+    if std.hash.blake3(obj.bytes.view_of()) != obj.hash { fail Error.Corrupt }
+    let key: str = hash_object_key(obj.hash)
+    if !kv_exists(mut r.db, key)? { kv_put(mut r.db, key, obj.bytes.clone())? }
+}
+
+fn put_encoded(mut r: Repo, enc: EncodedTable) needs { std.sys.Fs } fails { Error } {
+    for i in 0..enc.objects.len() {
+        let bytes: Vec<u8> = enc.objects[i].bytes.clone()
+        let hash: [u8; 32] = enc.objects[i].hash
+        r.put_known_object(ObjectWrite { bytes, hash })?
+    }
+}
+
+/// Reads an object and checks its hash. A missing or changed object is Corrupt.
+pub fn Repo.read_object(mut r: Repo, hash: [u8; 32]) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let key: str = hash_object_key(hash)
+    let raw: Vec<u8> = kv_get(mut r.db, key)? ?? fail Error.Corrupt
+    if std.hash.blake3(raw.view_of()) != hash { fail Error.Corrupt }
+    raw
+}
+
+pub fn Repo.table_root(mut r: Repo, hash: [u8; 32]) -> TableRoot needs { std.sys.Fs } fails { Error } {
+    decode_table_root(r.read_object(hash)?)?
+}
+
+pub fn Repo.load_table(mut r: Repo, root_hash: [u8; 32]) -> Table needs { std.sys.Fs } fails { Error } {
+    let root_bytes: Vec<u8> = r.read_object(root_hash)?
+    let root: TableRoot = decode_table_root(root_bytes.view_of())?
+    let chunks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(root.chunks.len())
+    for i in 0..root.chunks.len() {
+        let h: [u8; 32] = root.chunks[i]
+        chunks.push(r.read_object(h)?)
+    }
+    decode_table(root_bytes, chunks)?
+}
+
+// ---- commits and refs -----------------------------------------------------
+
+pub fn Repo.head_branch(mut r: Repo) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    match kv_get(mut r.db, "head")? {
+        .Some(raw) => .Some(utf8(raw)?),
+        .None => .None,
+    }
+}
+
+pub fn Repo.branch_ref(mut r: Repo, name: str) -> Option<[u8; 32]> needs { std.sys.Fs } fails { Error } {
+    match kv_get(mut r.db, ref_key(name))? {
+        .Some(raw) => .Some(bytes_to_hash(raw)?),
+        .None => .None,
+    }
+}
+
+pub fn Repo.read_commit(mut r: Repo, hash: [u8; 32]) -> Commit needs { std.sys.Fs } fails { Error } {
+    let raw: Vec<u8> = kv_get(mut r.db, commit_key(hash))? ?? fail Error.Corrupt
+    if std.hash.blake3(raw.view_of()) != hash { fail Error.Corrupt }
+    decode_commit(raw.view_of())?
+}
+
+pub fn Repo.snapshot_at(mut r: Repo, commit_hash: [u8; 32]) -> Snapshot needs { std.sys.Fs } fails { Error } {
+    let c: Commit = r.read_commit(commit_hash)?
+    let raw: Vec<u8> = r.read_object(c.root)?
+    decode_snapshot(raw.view_of())?
+}
+
+pub fn Repo.load_tables_at(mut r: Repo, commit_hash: [u8; 32]) -> Vec<Table> needs { std.sys.Fs } fails { Error } {
+    let snap: Snapshot = r.snapshot_at(commit_hash)?
+    let out: Vec<Table> = Vec.with_capacity<Table>(snap.tables.len())
+    for i in 0..snap.tables.len() {
+        let root: [u8; 32] = snap.tables[i].root
+        out.push(r.load_table(root)?)
+    }
+    out
+}
+
+pub fn Repo.table_at(mut r: Repo, commit_hash: [u8; 32], name: str) -> Table needs { std.sys.Fs } fails { Error } {
+    let snap: Snapshot = r.snapshot_at(commit_hash)?
+    for i in 0..snap.tables.len() {
+        if snap.tables[i].name == name {
+            let root: [u8; 32] = snap.tables[i].root
+            return r.load_table(root)?
+        }
+    }
+    fail Error.NotFound
+}
+
+fn is_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let ok: bool = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Resolves a branch name, HEAD, a full commit hash, or a unique hash prefix
+/// of at least 4 hex digits.
+pub fn Repo.resolve(mut r: Repo, rev: str) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    if rev == "HEAD" {
+        let head: str = r.head_branch()? ?? fail Error.NoCommit
+        return r.branch_ref(head)? ?? fail Error.NoCommit
+    }
+    if valid_branch_name(rev) {
+        match r.branch_ref(rev)? {
+            .Some(h) => return h,
+            .None => if r.head_branch()? is .Some(hname) && hname == rev { fail Error.NoCommit }
+        }
+    }
+    let low: str = std.text.ascii_lower_str(rev)
+    if low.len() == 64u64 && is_hex(low) {
+        let h: [u8; 32] = parse_hash(low)?
+        if kv_get(mut r.db, commit_key(h))? is .Some { return h }
+        fail Error.NotFound
+    }
+    if low.len() < 4u64 || !is_hex(low) { fail Error.NotFound }
+    let entries: Vec<kv.Entry> = kv_scan_prefix(r.db, "commit/${low}")?
+    if entries.len() == 0u64 { fail Error.NotFound }
+    if entries.len() > 1u64 { fail Error.Invalid }
+    let key: str = utf8(entries[0].key.clone())?
+    parse_hash(key[7u64..key.len()])?
+}
+
+pub fn Repo.head_commit(mut r: Repo) -> Option<[u8; 32]> needs { std.sys.Fs } fails { Error } {
+    let head: str = r.head_branch()? ?? return .None
+    r.branch_ref(head)?
+}
+
+// ---- branches -------------------------------------------------------------
+
+pub fn Repo.list_branches(mut r: Repo) -> Vec<BranchInfo> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<BranchInfo> = Vec.new<BranchInfo>()
+    let head: Option<str> = r.head_branch()?
+    let entries: Vec<kv.Entry> = kv_scan_prefix(r.db, "ref/")?
+    for i in 0..entries.len() {
+        let key: str = utf8(entries[i].key.clone())?
+        let name: str = key[4u64..key.len()].clone()
+        if !valid_branch_name(name) { fail Error.Corrupt }
+        let h: [u8; 32] = bytes_to_hash(entries[i].value.clone())?
+        let current: bool = match head { .Some(x) => x == name, .None => false }
+        out.push(BranchInfo { name, current, commit: .Some(h) })
+    }
+    match head {
+        .None => ()
+        .Some(hname) => {
+            let found: bool = false
+            for i in 0..out.len() {
+                if out[i].name == hname { found = true }
+            }
+            if !found { out.push(BranchInfo { name: hname, current: true, commit: .None }) }
+        }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+pub fn Repo.create_branch(mut r: Repo, name: str, from: Option<str>) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    if !valid_branch_name(name) { fail Error.Invalid }
+    if r.branch_ref(name)? is .Some { fail Error.AlreadyExists }
+    let h: [u8; 32] = match from {
+        .Some(rev) => r.resolve(rev)?,
+        .None => r.head_commit()? ?? fail Error.NoCommit,
+    }
+    kv_put(mut r.db, ref_key(name), hash_bytes(h))?
+    h
+}
+
+pub fn Repo.delete_branch(mut r: Repo, name: str) -> () needs { std.sys.Fs } fails { Error } {
+    if !valid_branch_name(name) { fail Error.Invalid }
+    match r.head_branch()? {
+        .Some(head) => if head == name { fail Error.Invalid },
+        .None => (),
+    }
+    if r.branch_ref(name)? is .None { fail Error.NotFound }
+    kv_delete(mut r.db, ref_key(name))?
+}
+
+pub fn Repo.switch_branch(mut r: Repo, name: str) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    if !valid_branch_name(name) { fail Error.Invalid }
+    let h: [u8; 32] = r.branch_ref(name)? ?? fail Error.NotFound
+    kv_put(mut r.db, "head", std.bytes.of_str(name))?
+    h
+}
+
+// ---- commits --------------------------------------------------------------
+
+fn schema_eq_root(t: Table, root: TableRoot) -> bool {
+    if t.name != root.name || t.pk != root.pk || t.columns.len() != root.columns.len() { return false }
+    for i in 0..t.columns.len() {
+        if t.columns[i].name != root.columns[i].name || t.columns[i].ty != root.columns[i].ty { return false }
+    }
+    true
+}
+
+fn find_entry(entries: [SnapshotEntry], name: str) -> i64 {
+    for i in 0..entries.len() {
+        if entries[i].name == name { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// Commits replacements and deletions on one branch. `branch` None means the
+/// current HEAD branch. The returned hash is visible only after the branch ref
+/// is updated in the same final atomic write batch as the commit record.
+pub fn Repo.commit_changes(
+    mut r: Repo,
+    branch: Option<str>,
+    puts: Vec<Table>,
+    deletes: Vec<str>,
+    author: str,
+    time_ns: i64,
+    message: str,
+) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    if author.len() == 0u64 || message.len() == 0u64 { fail Error.Invalid }
+    let target: str = match branch {
+        .Some(b) => { if !valid_branch_name(b) { fail Error.Invalid }; b.clone() }
+        .None => r.head_branch()? ?? fail Error.NoCommit,
+    }
+    let head_name: Option<str> = r.head_branch()?
+    let parent: Option<[u8; 32]> = r.branch_ref(target)?
+    if parent is .None {
+        let is_head: bool = match head_name { .Some(h) => h == target, .None => false }
+        if !is_head { fail Error.NotFound }
+    }
+    let entries: Vec<SnapshotEntry> = match parent {
+        .Some(p) => r.snapshot_at(p)?.tables.clone(),
+        .None => Vec.new<SnapshotEntry>(),
+    }
+    for i in 0..puts.len() {
+        let name: str = puts[i].name.clone()
+        if !is_ident(name) { fail Error.Invalid }
+        puts[i].validate()?
+        for j in 0..i {
+            if puts[j].name == name { fail Error.Invalid }
+        }
+    }
+    for i in 0..deletes.len() {
+        let name: str = deletes[i].clone()
+        if !is_ident(name) { fail Error.Invalid }
+        for j in 0..puts.len() { if puts[j].name == name { fail Error.Invalid } }
+        for j in 0..i { if deletes[j] == name { fail Error.Invalid } }
+        if find_entry(entries, name) < 0i64 { fail Error.NotFound }
+    }
+    let changed: bool = false
+    for i in 0..puts.len() {
+        let t: Table = puts[i].clone()
+        let idx: i64 = find_entry(entries, t.name)
+        if idx >= 0i64 {
+            let u: u64 = idx.to_u64()
+            let old_root: [u8; 32] = entries[u].root
+            let root: TableRoot = r.table_root(old_root)?
+            if !schema_eq_root(t, root) { fail Error.Invalid }
+            let enc: EncodedTable = encode_table(t)?
+            if enc.root != old_root {
+                put_encoded(mut r, enc)?
+                entries[u].root = enc.root
+                changed = true
+            }
+        } else {
+            let enc: EncodedTable = encode_table(t.clone())?
+            put_encoded(mut r, enc)?
+            entries.push(SnapshotEntry { name: t.name.clone(), root: enc.root })
+            changed = true
+        }
+    }
+    if deletes.len() > 0u64 {
+        let kept: Vec<SnapshotEntry> = Vec.with_capacity<SnapshotEntry>(entries.len())
+        for i in 0..entries.len() {
+            let drop: bool = false
+            for j in 0..deletes.len() { if entries[i].name == deletes[j] { drop = true } }
+            if drop { changed = true } else { kept.push(entries[i].clone()) }
+        }
+        entries = kept
+    }
+    if !changed { fail Error.NoChanges }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    let root_bytes: Vec<u8> = encode_snapshot(Snapshot { tables: entries })
+    let root_hash: [u8; 32] = r.put_object(root_bytes)?
+    let parents: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+    match parent { .Some(p) => parents.push(p), .None => () }
+    let c: Commit = Commit { root: root_hash, parents, author: author.clone(), time_ns, message: message.clone() }
+    let cbytes: Vec<u8> = encode_commit(c)
+    let ch: [u8; 32] = std.hash.blake3(cbytes.view_of())
+    kv_put(mut r.db, commit_key(ch), cbytes)?
+    let batch: kv.WriteBatch = kv.WriteBatch.new()
+    let rk: Vec<u8> = std.bytes.of_str(ref_key(target))
+    let hv: Vec<u8> = hash_bytes(ch)
+    batch.put(rk.view_of(), hv.view_of())
+    kv_write_batch(mut r.db, batch)?
+    ch
+}
+
+/// Walks first parents from `rev`. `limit == 0` means no limit.
+pub fn Repo.log(mut r: Repo, rev: str, limit: u64) -> Vec<CommitInfo> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<CommitInfo> = Vec.new<CommitInfo>()
+    let at: [u8; 32] = r.resolve(rev)?
+    let cur: Option<[u8; 32]> = .Some(at)
+    loop {
+        if limit > 0u64 && out.len() >= limit { break }
+        let h: [u8; 32] = match cur { .Some(x) => x, .None => break }
+        let c: Commit = r.read_commit(h)?
+        let next: Option<[u8; 32]> = if c.parents.len() > 0u64 { .Some(c.parents[0]) } else { .None }
+        out.push(CommitInfo { hash: h, commit: c })
+        cur = next
+    }
+    out
+}
+
+// ---- ancestor and merge ---------------------------------------------------
+
+pub fn Repo.is_ancestor(mut r: Repo, older: [u8; 32], newer: [u8; 32]) -> bool needs { std.sys.Fs } fails { Error } {
+    let seen: std.Set<str> = std.Set.new<str>()
+    let queue: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+    let _ = seen.insert(hash_hex(older))
+    queue.push(older)
+    let at: u64 = 0u64
+    while at < queue.len() {
+        let h: [u8; 32] = queue[at]
+        at += 1u64
+        if h == newer { return true }
+        let c: Commit = r.read_commit(h)?
+        for i in 0..c.parents.len() {
+            let p: [u8; 32] = c.parents[i]
+            if seen.insert(hash_hex(p)) { queue.push(p) }
+        }
+    }
+    false
+}
+
+pub fn Repo.common_ancestor(mut r: Repo, a: [u8; 32], b: [u8; 32]) -> Option<[u8; 32]> needs { std.sys.Fs } fails { Error } {
+    let ancestors: std.Set<str> = std.Set.new<str>()
+    let stack: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+    stack.push(a)
+    let _ = ancestors.insert(hash_hex(a))
+    while stack.len() > 0u64 {
+        let h: [u8; 32] = stack[stack.len() - 1u64]
+        let _ = stack.pop() ?? a
+        let c: Commit = r.read_commit(h)?
+        for i in 0..c.parents.len() {
+            let p: [u8; 32] = c.parents[i]
+            if ancestors.insert(hash_hex(p)) { stack.push(p) }
+        }
+    }
+    let seen: std.Set<str> = std.Set.new<str>()
+    let queue: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+    queue.push(b)
+    let _ = seen.insert(hash_hex(b))
+    let at: u64 = 0u64
+    while at < queue.len() {
+        let h: [u8; 32] = queue[at]
+        at += 1u64
+        if ancestors.contains(hash_hex(h)) { return .Some(h) }
+        let c: Commit = r.read_commit(h)?
+        for i in 0..c.parents.len() {
+            let p: [u8; 32] = c.parents[i]
+            if seen.insert(hash_hex(p)) { queue.push(p) }
+        }
+    }
+    .None
+}
+
+pub struct MergePreview {
+    pub status: MergeStatus,
+    pub ours: [u8; 32],
+    pub theirs: [u8; 32],
+    pub base: Option<[u8; 32]>,
+    pub tables: Vec<Table>,
+    pub conflicts: Vec<Conflict>,
+}
+
+/// Computes a merge without writing anything. `choices[i]` selects ours or
+/// theirs for conflict ordinal `i`; missing entries stay unresolved.
+pub fn Repo.merge_preview(mut r: Repo, target_branch: str, source_rev: str, choices: Vec<Side>) -> MergePreview needs { std.sys.Fs } fails { Error } {
+    if !valid_branch_name(target_branch) { fail Error.Invalid }
+    let ours: [u8; 32] = r.branch_ref(target_branch)? ?? fail Error.NoCommit
+    let theirs: [u8; 32] = r.resolve(source_rev)?
+    if ours == theirs {
+        let tables: Vec<Table> = r.load_tables_at(ours)?
+        return MergePreview { status: .UpToDate, ours, theirs, base: .Some(ours), tables, conflicts: Vec.new<Conflict>() }
+    }
+    if r.is_ancestor(ours, theirs)? {
+        let tables: Vec<Table> = r.load_tables_at(theirs)?
+        return MergePreview { status: .FastForward, ours, theirs, base: .Some(ours), tables, conflicts: Vec.new<Conflict>() }
+    }
+    let base: Option<[u8; 32]> = r.common_ancestor(ours, theirs)?
+    let base_tables: Vec<Table> = match base { .Some(b) => r.load_tables_at(b)?, .None => Vec.new<Table>() }
+    let ours_tables: Vec<Table> = r.load_tables_at(ours)?
+    let theirs_tables: Vec<Table> = r.load_tables_at(theirs)?
+    let merged: MergeResult = merge_tables(base_tables.view_of(), ours_tables.view_of(), theirs_tables.view_of(), choices.view_of())
+    if merged.conflicts.len() > 0u64 {
+        MergePreview { status: .Conflicts, ours, theirs, base, tables: ours_tables, conflicts: merged.conflicts }
+    } else if merged.tables == ours_tables {
+        MergePreview { status: .UpToDate, ours, theirs, base, tables: ours_tables, conflicts: Vec.new<Conflict>() }
+    } else {
+        MergePreview { status: .Merged, ours, theirs, base, tables: merged.tables, conflicts: Vec.new<Conflict>() }
+    }
+}
+
+/// Applies a merge. A fast-forward moves the branch ref to the source commit.
+/// A clean merge writes a new commit with both tips as parents. A merge with
+/// unresolved conflicts writes nothing.
+pub fn Repo.finalize_merge(
+    mut r: Repo,
+    target_branch: str,
+    source_rev: str,
+    choices: Vec<Side>,
+    author: str,
+    time_ns: i64,
+    message: str,
+) -> MergeOutcome needs { std.sys.Fs } fails { Error } {
+    if author.len() == 0u64 || message.len() == 0u64 { fail Error.Invalid }
+    let p: MergePreview = r.merge_preview(target_branch, source_rev, choices)?
+    if p.status is .Conflicts {
+        return MergeOutcome { status: .Conflicts, commit: p.ours, base: p.base, conflicts: p.conflicts }
+    }
+    if p.status is .UpToDate {
+        return MergeOutcome { status: .UpToDate, commit: p.ours, base: p.base, conflicts: p.conflicts }
+    }
+    if p.status is .FastForward {
+        kv_put(mut r.db, ref_key(target_branch), hash_bytes(p.theirs))?
+        return MergeOutcome { status: .FastForward, commit: p.theirs, base: p.base, conflicts: p.conflicts }
+    }
+    let entries: Vec<SnapshotEntry> = Vec.with_capacity<SnapshotEntry>(p.tables.len())
+    for i in 0..p.tables.len() {
+        let name: str = p.tables[i].name.clone()
+        let enc: EncodedTable = encode_table(p.tables[i].clone())?
+        put_encoded(mut r, enc)?
+        entries.push(SnapshotEntry { name, root: enc.root })
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    let root_bytes: Vec<u8> = encode_snapshot(Snapshot { tables: entries })
+    let root_hash: [u8; 32] = r.put_object(root_bytes)?
+    let parents: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+    parents.push(p.ours)
+    parents.push(p.theirs)
+    let c: Commit = Commit { root: root_hash, parents, author: author.clone(), time_ns, message: message.clone() }
+    let cbytes: Vec<u8> = encode_commit(c)
+    let ch: [u8; 32] = std.hash.blake3(cbytes.view_of())
+    kv_put(mut r.db, commit_key(ch), cbytes)?
+    let batch: kv.WriteBatch = kv.WriteBatch.new()
+    let rk: Vec<u8> = std.bytes.of_str(ref_key(target_branch))
+    let hv: Vec<u8> = hash_bytes(ch)
+    batch.put(rk.view_of(), hv.view_of())
+    kv_write_batch(mut r.db, batch)?
+    MergeOutcome { status: .Merged, commit: ch, base: p.base, conflicts: Vec.new<Conflict>() }
+}
+
+// ---- pending merges -------------------------------------------------------
+
+pub fn Repo.save_pending(mut r: Repo, p: Pending) -> () needs { std.sys.Fs } fails { Error } {
+    let key: str = pending_key(p.branch.clone())
+    let bytes: Vec<u8> = encode_pending(p)
+    kv_put(mut r.db, key, bytes)?
+}
+
+pub fn Repo.load_pending(mut r: Repo, branch: str) -> Option<Pending> needs { std.sys.Fs } fails { Error } {
+    match kv_get(mut r.db, pending_key(branch))? {
+        .None => .None,
+        .Some(raw) => .Some(decode_pending(raw.view_of())?),
+    }
+}
+
+pub fn Repo.clear_pending(mut r: Repo, branch: str) -> () needs { std.sys.Fs } fails { Error } {
+    if kv_get(mut r.db, pending_key(branch))? is .Some { kv_delete(mut r.db, pending_key(branch))? }
+}
+
+// ---- fsck -----------------------------------------------------------------
+
+pub fn Repo.fsck(mut r: Repo) -> FsckReport needs { std.sys.Fs } fails { Error } {
+    match kv_get(mut r.db, "meta/format")? {
+        .Some(raw) => if utf8(raw)? != format_tag() { fail Error.Unsupported },
+        .None => fail Error.Corrupt,
+    }
+    let object_hashes: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+    let objs: Vec<kv.Entry> = kv_scan_prefix(r.db, "obj/")?
+    for i in 0..objs.len() {
+        let key: str = utf8(objs[i].key.clone())?
+        if key.len() != 68u64 { fail Error.Corrupt }
+        let h: [u8; 32] = parse_hash(key[4u64..key.len()])?
+        if std.hash.blake3(objs[i].value.view_of()) != h { fail Error.Corrupt }
+        object_hashes.push(h)
+    }
+    let referenced: std.Set<str> = std.Set.new<str>()
+    let commits: u64 = 0u64
+    let tables: u64 = 0u64
+    let rows: u64 = 0u64
+    let centries: Vec<kv.Entry> = kv_scan_prefix(r.db, "commit/")?
+    for i in 0..centries.len() {
+        let key: str = utf8(centries[i].key.clone())?
+        if key.len() != 71u64 { fail Error.Corrupt }
+        let h: [u8; 32] = parse_hash(key[7u64..key.len()])?
+        if std.hash.blake3(centries[i].value.view_of()) != h { fail Error.Corrupt }
+        let c: Commit = decode_commit(centries[i].value.view_of())?
+        let _ = referenced.insert(hash_hex(c.root))
+        let root_bytes: Vec<u8> = r.read_object(c.root)?
+        let snap: Snapshot = decode_snapshot(root_bytes.view_of())?
+        for ti in 0..snap.tables.len() {
+            let se_name: str = snap.tables[ti].name.clone()
+            let se_root: [u8; 32] = snap.tables[ti].root
+            let _ = referenced.insert(hash_hex(se_root))
+            let rb: Vec<u8> = r.read_object(se_root)?
+            let tr: TableRoot = decode_table_root(rb.view_of())?
+            if tr.name != se_name { fail Error.Corrupt }
+            let chunks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(tr.chunks.len())
+            for ci in 0..tr.chunks.len() {
+                let ch: [u8; 32] = tr.chunks[ci]
+                let _ = referenced.insert(hash_hex(ch))
+                chunks.push(r.read_object(ch)?)
+            }
+            let t: Table = decode_table(rb, chunks)?
+            tables += 1u64
+            rows += t.rows.len()
+        }
+        for pi in 0..c.parents.len() {
+            let ph: [u8; 32] = c.parents[pi]
+            let _ = r.read_commit(ph)?
+        }
+        commits += 1u64
+    }
+    let branches: u64 = 0u64
+    let rentries: Vec<kv.Entry> = kv_scan_prefix(r.db, "ref/")?
+    for i in 0..rentries.len() {
+        let key: str = utf8(rentries[i].key.clone())?
+        let name: str = key[4u64..key.len()].clone()
+        if !valid_branch_name(name) { fail Error.Corrupt }
+        let h: [u8; 32] = bytes_to_hash(rentries[i].value.clone())?
+        let _ = r.read_commit(h)?
+        branches += 1u64
+    }
+    let head: str = r.head_branch()? ?? fail Error.Corrupt
+    if !valid_branch_name(head) { fail Error.Corrupt }
+    if r.branch_ref(head)? is .None && commits > 0u64 { fail Error.Corrupt }
+    let pending: u64 = 0u64
+    let pentries: Vec<kv.Entry> = kv_scan_prefix(r.db, "merge/")?
+    for i in 0..pentries.len() {
+        let key: str = utf8(pentries[i].key.clone())?
+        let name: str = key[6u64..key.len()].clone()
+        let p: Pending = decode_pending(pentries[i].value.view_of())?
+        if p.branch != name { fail Error.Corrupt }
+        let _ = r.read_commit(p.ours)?
+        let _ = r.read_commit(p.theirs)?
+        pending += 1u64
+    }
+    let orphans: u64 = 0u64
+    for i in 0..object_hashes.len() {
+        if !referenced.contains(hash_hex(object_hashes[i])) { orphans += 1u64 }
+    }
+    FsckReport { objects: object_hashes.len(), commits, branches, pending, tables, rows, orphans }
+}

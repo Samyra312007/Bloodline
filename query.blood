@@ -1,0 +1,137 @@
+/// SQL reads. A snapshot is loaded into a private in-memory SQLite database
+/// through bsqlite, then one SELECT runs against it. Writes never use SQL.
+namespace bl
+
+@derive(std.Eq, std.Show)
+pub enum SqlValue {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+@derive(std.Eq)
+pub struct QueryTable {
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<SqlValue>>,
+}
+
+fn sql_type(ty: ColType) -> str {
+    match ty {
+        .Int => "INTEGER",
+        .Text => "TEXT",
+        .Bytes => "BLOB",
+    }
+}
+
+fn create_sql(t: Table) -> str {
+    let s: str = "CREATE TABLE \"${t.name}\" ("
+    for i in 0..t.columns.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push("\"${t.columns[i].name}\" ${sql_type(t.columns[i].ty)}")
+    }
+    s.push(", PRIMARY KEY(\"${t.columns[t.pk].name}\"))")
+    s
+}
+
+fn insert_sql(t: Table) -> str {
+    let s: str = "INSERT INTO \"${t.name}\" VALUES ("
+    for i in 0..t.columns.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push("?")
+    }
+    s.push(")")
+    s
+}
+
+fn bound(v: Value) -> bsqlite.OwnedVal {
+    match v {
+        .Int(i) => bsqlite.OwnedVal.Int(i),
+        .Text(s) => bsqlite.OwnedVal.text(s),
+        .Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
+    }
+}
+
+fn sql_value(v: bsqlite.OwnedVal) -> SqlValue {
+    match v {
+        .Null => .Null,
+        .Int(i) => .Int(i),
+        .Real(f) => .Real(f),
+        .Text(b) => .Text(b.clone()),
+        .Blob(b) => .Blob(b.clone()),
+    }
+}
+
+/// Runs exactly one SELECT over `tables` in a fresh in-memory database.
+pub fn run_select(tables: [Table], query: str) -> QueryTable needs { std.sys.Fs } fails { Error } {
+    let q: str = query.trim()
+    if q.len() == 0u64 || q.len() > 1_000_000u64 { fail Error.Sql }
+    let low: str = std.text.ascii_lower_str(q)
+    if !low.starts_with("select") { fail Error.Sql }
+    let db: bsqlite.Database = match (try bsqlite.Database.open_memory_rw()) {
+        .Ok(v) => v,
+        .Err(_) => fail Error.Sql,
+    }
+    defer bsqlite.Database.close(move db)
+    for ti in 0..tables.len() {
+        let t: Table = tables[ti].clone()
+        let cs: str = create_sql(t)
+        match (try db.exec(cs)) {
+            .Ok(_) => (),
+            .Err(_) => fail Error.Sql,
+        }
+        let isql: str = insert_sql(t)
+        for ri in 0..t.rows.len() {
+            let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity<bsqlite.OwnedVal>(t.columns.len())
+            for ci in 0..t.columns.len() { params.push(bound(t.rows[ri][ci])) }
+            match (try db.exec_params(isql, params.view_of())) {
+                .Ok(_) => (),
+                .Err(_) => fail Error.Sql,
+            }
+        }
+    }
+    let rs: bsqlite.RowSet = match (try db.query(q)) {
+        .Ok(v) => v,
+        .Err(_) => fail Error.Sql,
+    }
+    let columns: Vec<str> = Vec.with_capacity<str>(rs.columns.len())
+    for i in 0..rs.columns.len() { columns.push(rs.columns[i].name.clone()) }
+    let rows: Vec<Vec<SqlValue>> = Vec.with_capacity<Vec<SqlValue>>(rs.rows.len())
+    for ri in 0..rs.rows.len() {
+        let vals: Vec<SqlValue> = Vec.with_capacity<SqlValue>(rs.rows[ri].vals.len())
+        for ci in 0..rs.rows[ri].vals.len() {
+            vals.push(sql_value(rs.rows[ri].vals[ci].clone()))
+        }
+        rows.push(vals)
+    }
+    QueryTable { columns, rows }
+}
+
+pub fn sql_value_text(v: SqlValue) -> str {
+    match v {
+        .Null => "NULL",
+        .Int(i) => "${i}",
+        .Real(f) => "${f}",
+        .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "<binary>",
+        .Blob(b) => "X'${std.enc.hex_str(b.view_of())}'",
+    }
+}
+
+/// TSV with a header row. NULL is `NULL`; BLOB is `X'hex'`.
+pub fn QueryTable.to_tsv(r: QueryTable) -> str {
+    let out: str = ""
+    for i in 0..r.columns.len() {
+        if i > 0u64 { out.push("\t") }
+        out.push(r.columns[i].clone())
+    }
+    out.push("\n")
+    for ri in 0..r.rows.len() {
+        for ci in 0..r.rows[ri].len() {
+            if ci > 0u64 { out.push("\t") }
+            out.push(sql_value_text(r.rows[ri][ci]))
+        }
+        out.push("\n")
+    }
+    out
+}
