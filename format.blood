@@ -274,9 +274,22 @@ pub fn Table.validate(t: Table) fails { Error } {
     }
 }
 
+fn row_fits_columns(row: [Value], cols: [Column]) -> bool {
+    if row.len() != cols.len() { return false }
+    for c in 0..row.len() {
+        let ok: bool = match (cols[c].ty, row[c]) {
+            (.Int, .Int(_)) | (.Text, .Text(_)) | (.Bytes, .Bytes(_)) => true,
+            _ => false,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
 /// Inserts or replaces a row by primary key, then keeps the table sorted.
+/// The row is checked against the schema before anything changes.
 pub fn Table.put(mut t: Table, row: Vec<Value>) fails { Error } {
-    if row.len() != t.columns.len() { fail Error.Invalid }
+    if !row_fits_columns(row.view_of(), t.columns.view_of()) { fail Error.Invalid }
     let key: Value = row[t.pk].clone()
     let replaced: bool = false
     for i in 0..t.rows.len() {
@@ -296,7 +309,11 @@ pub fn Table.put(mut t: Table, row: Vec<Value>) fails { Error } {
 pub fn Table.remove(mut t: Table, key: Value) -> bool {
     for i in 0..t.rows.len() {
         if value_cmp(t.rows[i][t.pk], key) is .Equal {
-            let _removed: Vec<Value> = t.rows.remove(i) ?? Vec.new<Value>()
+            let kept: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(t.rows.len() - 1u64)
+            for j in 0..t.rows.len() {
+                if j != i { kept.push(t.rows[j].clone()) }
+            }
+            t.rows = kept
             return true
         }
     }
