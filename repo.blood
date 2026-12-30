@@ -503,13 +503,13 @@ pub fn Repo.log(mut r: Repo, rev: str, limit: u64) -> Vec<CommitInfo> needs { st
 pub fn Repo.is_ancestor(mut r: Repo, older: [u8; 32], newer: [u8; 32]) -> bool needs { std.sys.Fs } fails { Error } {
     let seen: std.Set<str> = std.Set.new<str>()
     let queue: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
-    let _ = seen.insert(hash_hex(older))
-    queue.push(older)
+    let _ = seen.insert(hash_hex(newer))
+    queue.push(newer)
     let at: u64 = 0u64
     while at < queue.len() {
         let h: [u8; 32] = queue[at]
         at += 1u64
-        if h == newer { return true }
+        if h == older { return true }
         let c: Commit = r.read_commit(h)?
         for i in 0..c.parents.len() {
             let p: [u8; 32] = c.parents[i]
